@@ -1,0 +1,58 @@
+# Google Colab 日本語 100M モデル SFT（チャット化）設定
+
+seed: 42
+
+sft:
+  # 事前学習済みチェックポイントのディレクトリ（または .pt ファイル）
+  init_from: /content/drive/MyDrive/small-llm-lab/checkpoints/ja_100m_pretrain
+
+data:
+  # instruction / input / output 形式の公開日本語データセットを指定（差し替え可）
+  dataset: kunishou/databricks-dolly-15k-ja
+  dataset_config: null
+  split: train
+  instruction_field: instruction
+  input_field: input
+  output_field: output
+  # 会話リスト形式データセットを使う場合は列名を指定（例: messages / conversations）
+  messages_field: null
+  tokenizer_name: /content/drive/MyDrive/small-llm-lab/data/ja_100m/tokenizer
+  val_ratio: 0.02
+  max_samples: null
+  max_seq_len: 1024
+
+train:
+  device: auto
+  dtype: bf16
+  compile: false
+  grad_checkpointing: false
+  micro_batch_size: 8
+  grad_accum_steps: 4
+  epochs: 3
+  # max_steps を指定すると epochs より優先されます
+  max_steps: null
+  learning_rate: 5.0e-5
+  min_lr: 5.0e-6
+  warmup_steps: 50
+  weight_decay: 0.01
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  num_workers: 0
+  log_interval: 10
+  eval_interval: 100
+  eval_steps: 20
+  sample_interval: 100
+  save_interval: 200
+  keep_last_checkpoints: 3
+  checkpoint_dir: /content/drive/MyDrive/small-llm-lab/checkpoints/ja_100m_sft
+  auto_resume: true
+
+sampling:
+  prompts:
+    - "日本の四季について簡単に教えてください。"
+    - "人工知能とは何ですか？"
+  max_new_tokens: 128
+  temperature: 0.7
+  top_k: 40
+  top_p: 0.9

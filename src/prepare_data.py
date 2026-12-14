@@ -65,6 +65,62 @@ def _flush_buffer(buf: list[int], file_handle: Any, np_dtype: np.dtype) -> int:
     return count
 
 
+def _iter_encoded_docs(
+    text_iter: Iterable[str],
+    tokenizer: Any,
+    encode_single: Any,
+    add_eos: bool,
+    eos_token_id: int | None,
+    batch_size: int,
+) -> Iterable[list[int]]:
+    use_fast_batch = bool(getattr(tokenizer, "is_fast", False)) and callable(tokenizer)
+    if not use_fast_batch:
+        for text in text_iter:
+            if not isinstance(text, str) or not text:
+                continue
+            ids = [int(t) for t in encode_single(text)]
+            if add_eos and eos_token_id is not None:
+                ids.append(int(eos_token_id))
+            if ids:
+                yield ids
+        return
+
+    batch: list[str] = []
+    for text in text_iter:
+        if not isinstance(text, str) or not text:
+            continue
+        batch.append(text)
+        if len(batch) >= batch_size:
+            encoded = tokenizer(
+                batch,
+                add_special_tokens=False,
+                truncation=False,
+                return_attention_mask=False,
+                return_token_type_ids=False,
+            )["input_ids"]
+            batch.clear()
+            for doc_ids in encoded:
+                ids = [int(t) for t in doc_ids]
+                if add_eos and eos_token_id is not None:
+                    ids.append(int(eos_token_id))
+                if ids:
+                    yield ids
+    if batch:
+        encoded = tokenizer(
+            batch,
+            add_special_tokens=False,
+            truncation=False,
+            return_attention_mask=False,
+            return_token_type_ids=False,
+        )["input_ids"]
+        for doc_ids in encoded:
+            ids = [int(t) for t in doc_ids]
+            if add_eos and eos_token_id is not None:
+                ids.append(int(eos_token_id))
+            if ids:
+                yield ids
+
+
 def prepare_tokens_from_iterator(
     text_iter: Iterable[str],
     tokenizer: Any,
@@ -80,6 +136,7 @@ def prepare_tokens_from_iterator(
     text_field: str = "text",
     tokenizer_name: str | None = None,
     show_progress: bool = False,
+    batch_size: int = 128,
 ) -> dict[str, Any]:
     """Stream texts through a tokenizer directly into train.bin/val.bin and meta.json."""
     if not 0.0 <= val_ratio < 1.0:
@@ -88,6 +145,8 @@ def prepare_tokens_from_iterator(
         raise ValueError(f"max_tokens must be positive when set, got {max_tokens}")
     if chunk_size <= 0:
         raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -108,12 +167,6 @@ def prepare_tokens_from_iterator(
     val_tokens = 0
     total_tokens = 0
 
-    def _encode_doc(text: str) -> list[int]:
-        ids = [int(t) for t in encode(text)]
-        if add_eos and eos_token_id is not None:
-            ids.append(int(eos_token_id))
-        return ids
-
     pbar = tqdm(
         total=max_tokens,
         unit="tok",
@@ -124,12 +177,14 @@ def prepare_tokens_from_iterator(
     try:
         with train_bin_path.open("wb") as train_f, val_bin_path.open("wb") as val_f:
             if val_text_iter is None:
-                for text in text_iter:
-                    if not isinstance(text, str) or not text:
-                        continue
-                    ids = _encode_doc(text)
-                    if not ids:
-                        continue
+                for ids in _iter_encoded_docs(
+                    text_iter,
+                    tokenizer,
+                    encode,
+                    add_eos,
+                    eos_token_id,
+                    batch_size,
+                ):
                     if max_tokens is not None:
                         remaining = max_tokens - total_tokens
                         if remaining <= 0:
@@ -163,12 +218,14 @@ def prepare_tokens_from_iterator(
                     val_limit = None
 
                 train_collected = 0
-                for text in text_iter:
-                    if not isinstance(text, str) or not text:
-                        continue
-                    ids = _encode_doc(text)
-                    if not ids:
-                        continue
+                for ids in _iter_encoded_docs(
+                    text_iter,
+                    tokenizer,
+                    encode,
+                    add_eos,
+                    eos_token_id,
+                    batch_size,
+                ):
                     if train_limit is not None:
                         remaining = train_limit - train_collected
                         if remaining <= 0:
@@ -184,14 +241,16 @@ def prepare_tokens_from_iterator(
                         break
 
                 val_collected = 0
-                for text in val_text_iter:
+                for ids in _iter_encoded_docs(
+                    val_text_iter,
+                    tokenizer,
+                    encode,
+                    add_eos,
+                    eos_token_id,
+                    batch_size,
+                ):
                     if val_limit == 0:
                         break
-                    if not isinstance(text, str) or not text:
-                        continue
-                    ids = _encode_doc(text)
-                    if not ids:
-                        continue
                     if val_limit is not None:
                         remaining = val_limit - val_collected
                         if remaining <= 0:
