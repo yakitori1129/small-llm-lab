@@ -107,6 +107,17 @@ def get_lr(
     return min_lr + coeff * (learning_rate - min_lr)
 
 
+def resolve_max_steps(train_cfg: dict[str, Any], tokens_per_step: int) -> int:
+    """Resolve optimization step budget from explicit max_steps or target_tokens."""
+    if train_cfg.get("max_steps") is not None:
+        return int(train_cfg["max_steps"])
+    if train_cfg.get("target_tokens") is not None:
+        if tokens_per_step <= 0:
+            raise ValueError(f"tokens_per_step must be positive, got {tokens_per_step}")
+        return max(1, math.ceil(int(train_cfg["target_tokens"]) / tokens_per_step))
+    return 1000
+
+
 def configure_optimizer(
     model: SmallLM,
     learning_rate: float,
@@ -387,6 +398,9 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
         str(train_cfg.get("device", "auto")),
         str(train_cfg.get("dtype", "bf16")),
     )
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     raw_model = SmallLM(model_cfg)
     grad_checkpointing = bool(train_cfg.get("grad_checkpointing", False))
@@ -395,7 +409,8 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
 
     micro_batch_size = int(train_cfg.get("micro_batch_size", 16))
     grad_accum_steps = int(train_cfg.get("grad_accum_steps", 1))
-    max_steps = int(train_cfg.get("max_steps", 1000))
+    tokens_per_step = micro_batch_size * grad_accum_steps * model_cfg.max_seq_len
+    max_steps = resolve_max_steps(train_cfg, tokens_per_step)
     learning_rate = float(train_cfg.get("learning_rate", 3e-4))
     min_lr = float(train_cfg.get("min_lr", 3e-5))
     warmup_steps = int(train_cfg.get("warmup_steps", 100))
@@ -479,7 +494,6 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
 
     total_params = raw_model.num_parameters(non_embedding=False)
     non_emb_params = raw_model.num_parameters(non_embedding=True)
-    tokens_per_step = micro_batch_size * grad_accum_steps * model_cfg.max_seq_len
     est_steps_per_epoch = max(1, len(train_loader) // grad_accum_steps)
     planned_total_tokens = max_steps * tokens_per_step
 
