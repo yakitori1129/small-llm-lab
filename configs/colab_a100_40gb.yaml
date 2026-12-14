@@ -1,0 +1,74 @@
+# Google Colab（A100 40GB）本番学習用設定
+# モデル規模: 約 101.5M パラメータ（gpt2 語彙 50,257、重み共有あり）
+#
+# 【日英データセット・トークナイザーへの差し替え例】
+# 例: 日本語 Wikipedia / FineWeb-Edu / llm-jp 系コーパス等に切り替える場合:
+#   data.dataset: "HuggingFaceFW/fineweb-edu" など（config 指定が必要な場合は dataset_config を設定）
+#   data.text_field: "text"
+#   data.tokenizer_name: "llm-jp/llm-jp-3-1.8b" や "rinna/japanese-gpt-neox-3.6b" など
+#   data.data_dir: "/content/drive/MyDrive/small-llm-lab/data/ja_en_corpus"
+# model.vocab_size は null のままにしておけば meta.json から自動取得されます。
+
+seed: 42
+
+data:
+  data_dir: /content/drive/MyDrive/small-llm-lab/data/tinystories
+  dataset: roneneldan/TinyStories
+  dataset_config: null
+  split: train
+  val_split: null
+  text_field: text
+  tokenizer_name: gpt2
+  val_ratio: 0.01
+  # 全量学習時は null（軽量テスト時は数値指定、例: 50000000）
+  max_tokens: null
+
+model:
+  # null を指定すると data_dir/meta.json の vocab_size を自動使用（トークナイザー差し替え時に変更不要）
+  vocab_size: null
+  d_model: 768
+  n_layers: 10
+  n_heads: 12
+  n_kv_heads: 4
+  mlp_hidden_dim: 2048
+  max_seq_len: 1024
+  rope_theta: 10000.0
+  norm_eps: 1.0e-6
+  dropout: 0.0
+  tie_word_embeddings: true
+
+train:
+  device: auto
+  dtype: bf16
+  compile: true
+  grad_checkpointing: false
+  micro_batch_size: 32
+  grad_accum_steps: 4
+  max_steps: 10000
+  learning_rate: 4.0e-4
+  min_lr: 4.0e-5
+  warmup_steps: 500
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  num_workers: 2
+  log_interval: 20
+  eval_interval: 500
+  eval_steps: 50
+  sample_interval: 500
+  save_interval: 1000
+  keep_last_checkpoints: 3
+  checkpoint_dir: /content/drive/MyDrive/small-llm-lab/checkpoints/colab_a100_40gb
+  auto_resume: true
+
+sampling:
+  prompts:
+    - "Once upon a time, there was a little"
+    - "The scientist looked at the sky and"
+    # 日本語モデル学習時のプロンプト例:
+    # - "むかしむかし、あるところに"
+  max_new_tokens: 96
+  temperature: 0.8
+  top_k: 50
+  top_p: 0.95

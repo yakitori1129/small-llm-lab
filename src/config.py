@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+import copy
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+_SCIENTIFIC_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$")
+_STEP_CKPT_RE = re.compile(r"^step_(\d+)\.pt$")
+
+
+def load_yaml_config(path: str | Path) -> dict[str, Any]:
+    """Load a YAML configuration file into a dictionary."""
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+    with config_path.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Config root must be a mapping, got {type(data).__name__}")
+    return data
+
+
+def _parse_override_value(raw_value: str) -> Any:
+    """Parse a CLI override string using YAML typing with scientific-notation fix."""
+    if raw_value == "":
+        return ""
+    parsed = yaml.safe_load(raw_value)
+    if isinstance(parsed, str) and _SCIENTIFIC_FLOAT_RE.fullmatch(parsed.strip()):
+        return float(parsed.strip())
+    return parsed
+
+
+def apply_overrides(config: dict[str, Any], overrides: list[str]) -> dict[str, Any]:
+    """Apply `section.key=value` CLI overrides without mutating the input dict."""
+    updated = copy.deepcopy(config)
+    for item in overrides:
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid override '{item}'. Expected format: section.key=value"
+            )
+        key_path, raw_value = item.split("=", 1)
+        parts = [p.strip() for p in key_path.split(".") if p.strip()]
+        if not parts:
+            raise ValueError(f"Empty key path in override '{item}'")
+
+        cursor: Any = updated
+        for section in parts[:-1]:
+            if not isinstance(cursor, dict) or section not in cursor:
+                raise KeyError(f"Config section '{section}' not found for '{key_path}'")
+            if not isinstance(cursor[section], dict):
+                raise KeyError(
+                    f"Config path '{section}' is not a mapping for '{key_path}'"
+                )
+            cursor = cursor[section]
+
+        leaf = parts[-1]
+        if not isinstance(cursor, dict) or leaf not in cursor:
+            raise KeyError(f"Config key '{key_path}' not found")
+        cursor[leaf] = _parse_override_value(raw_value)
+    return updated
+
+
+def find_latest_checkpoint(checkpoint_dir: str | Path) -> Path | None:
+    """Locate a checkpoint file directly or find the latest checkpoint in a directory."""
+    path = Path(checkpoint_dir)
+    if path.is_file():
+        return path
+    if not path.is_dir():
+        return None
+
+    latest_file = path / "latest.pt"
+    if latest_file.is_file():
+        return latest_file
+
+    step_files: list[tuple[int, Path]] = []
+    for candidate in path.iterdir():
+        if not candidate.is_file():
+            continue
+        match = _STEP_CKPT_RE.match(candidate.name)
+        if match:
+            step_files.append((int(match.group(1)), candidate))
+
+    if not step_files:
+        return None
+    step_files.sort(key=lambda item: item[0])
+    return step_files[-1][1]

@@ -1,0 +1,66 @@
+# ローカル GPU（RTX 3060 12GB / RAM 16GB / Windows）検証用設定
+# モデル規模: 約 20.2M パラメータ（gpt2 語彙 50,257、重み共有あり）
+
+seed: 42
+
+data:
+  data_dir: data/tinystories
+  dataset: roneneldan/TinyStories
+  dataset_config: null
+  split: train
+  val_split: null
+  text_field: text
+  tokenizer_name: gpt2
+  val_ratio: 0.01
+  # ローカル検証向けにトークン数を制限（全量使う場合は null）
+  max_tokens: 20000000
+
+model:
+  vocab_size: 50257
+  d_model: 256
+  n_layers: 10
+  n_heads: 4
+  n_kv_heads: 2
+  mlp_hidden_dim: 704
+  max_seq_len: 512
+  rope_theta: 10000.0
+  norm_eps: 1.0e-6
+  dropout: 0.0
+  tie_word_embeddings: true
+
+train:
+  device: auto
+  dtype: bf16
+  # Windows 環境での安定性を優先し torch.compile は無効
+  compile: false
+  # 12GB VRAM 節約のため勾配チェックポイントを有効化
+  grad_checkpointing: true
+  micro_batch_size: 16
+  grad_accum_steps: 4
+  max_steps: 2000
+  learning_rate: 6.0e-4
+  min_lr: 6.0e-5
+  warmup_steps: 100
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  # Windows の DataLoader spawn 負荷や RAM 16GB 節約のため 0 推奨
+  num_workers: 0
+  log_interval: 10
+  eval_interval: 200
+  eval_steps: 20
+  sample_interval: 200
+  save_interval: 500
+  keep_last_checkpoints: 3
+  checkpoint_dir: checkpoints/local_3060_12gb
+  auto_resume: true
+
+sampling:
+  prompts:
+    - "Once upon a time, there was a little"
+    - "One day, a small dog"
+  max_new_tokens: 64
+  temperature: 0.8
+  top_k: 50
+  top_p: 0.95
