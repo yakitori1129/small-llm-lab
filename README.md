@@ -21,17 +21,18 @@ small-llm-lab/
 │   └── colab_ja_100m_sft.yaml      # 日本語 100M SFT 用（databricks-dolly-15k-ja）
 ├── notebooks/
 │   ├── train_colab.ipynb           # 英語 TinyStories 用ランチャー
-│   ├── 01_prepare_ja_data_cpu.ipynb # [CPU] 日本語 32k トークナイザー＆前処理
-│   └── 02_train_ja_100m_gpu.ipynb   # [A100 GPU] 日本語 100M 事前学習＆SFT
+│   ├── 01_prepare_ja_data_cpu.ipynb # [CPU] 日本語 32k トークナイザー＆前処理（分割安全転送）
+│   └── 02_train_ja_100m_gpu.ipynb   # [GPU] 全 Colab GPU 自動最適化 事前学習＆SFT
 ├── src/
 │   ├── chat.py                     # SFT 済みモデルの対話 CLI
 │   ├── chat_format.py              # チャット特殊トークン＆Loss Masking 共通定義
-│   ├── config.py                   # YAML 読み込み・CLI 上書き・最新 ckpt 探索
+│   ├── config.py                   # YAML 読み込み・CLI 上書き・候補 ckpt 探索
 │   ├── dataset.py                  # numpy.memmap 低 RAM データローダー
 │   ├── generate.py                 # チェックポイントからの推論 CLI
+│   ├── gpu_autotune.py             # GPU 自動検出・T4 ガード・バッチ自動最適化
 │   ├── prepare_data.py             # ストリーミングデータ前処理
 │   ├── sft.py                      # SFT（チャット化）学習スクリプト
-│   ├── train.py                    # 共通事前学習スクリプト
+│   ├── train.py                    # 共通事前学習スクリプト（5分毎安全保存・緊急保存対応）
 │   ├── train_tokenizer.py          # 日本語 32k BPE トークナイザー学習
 │   └── model/
 │       ├── config.py               # ModelConfig
@@ -39,7 +40,8 @@ small-llm-lab/
 │       └── transformer.py          # SmallLM
 ├── tests/
 │   ├── test_smoke.py               # 既存英語・共通スモークテスト
-│   └── test_ja_sft.py              # 日本語トークナイザー・SFT・Chat テスト
+│   ├── test_ja_sft.py              # 日本語トークナイザー・SFT・Chat テスト
+│   └── test_gpu_autotune_and_safe_ckpt.py # GPU 自動最適化・5分保存・2世代復旧テスト
 ├── requirements.txt
 └── README.md
 ```
@@ -124,21 +126,24 @@ data:
 
 ## 3. 日本語 100M モデルの事前学習（ClimbMix-Ja）＋ SFT（Colab 2 ステップ構成）
 
-GPU Compute Unit（CU）の消費を抑えるため、**CPU ランタイムでの前処理**と **A100 GPU ランタイムでの学習**を 2 つのノートブックに分離しています。
+GPU Compute Unit（CU）の消費を抑えつつ Google Drive FUSE 上の破損を防ぐため、**CPU ランタイムでの分割前処理**と **T4 以外の全 GPU 自動最適化＋5 分毎安全保存**を採用しています。
 
-### ステップ 1: CPU ランタイムでトークナイザー＆データ準備
+### ステップ 1: CPU ランタイムでトークナイザー＆分割データ準備
 
 1. [`notebooks/01_prepare_ja_data_cpu.ipynb`](notebooks/01_prepare_ja_data_cpu.ipynb) を Google Colab で開き、ランタイムを **CPU（可能ならハイメモリ）** に設定して上から実行します。
 2. `src/train_tokenizer.py` により `KantaHayashiAI/ClimbMix-Ja` から 32k 語彙の日本語 BPE トークナイザー（チャット特殊トークン `<|bos|>`, `<|eos|>`, `<|pad|>`, `<|user|>`, `<|assistant|>` 登録済み）を作成します。
-3. 続けて `src/prepare_data.py` で事前トークン化（デフォルト 2.5B トークン、お試し時はノートブック内の `MAX_TOKENS = 50_000_000` に変更）を行い、Google Drive (`/content/drive/MyDrive/small-llm-lab/data/ja_100m/`) に `train.bin` / `val.bin` / `meta.json` / `tokenizer/` を保存します。
+3. 続けてローカル SSD (`/content/tmp_ja_100m`) へトークン化（デフォルト 2.5B トークン、お試し時は `MAX_TOKENS = 50_000_000`）を書き出した後、`split -b 1000M` で `train.bin.part.*` に分割して Google Drive へコピーし、`drive.flush_and_unmount()` → 再マウントしてバイト数整合性を検証します。
 4. 完了後は `AUTO_DISCONNECT = True` により自動でランタイムを切断します。
 
-### ステップ 2: A100 GPU ランタイムで事前学習＋SFT
+### ステップ 2: Colab GPU ランタイム（L4 / A100 / H100 / RTX PRO 6000 等）で事前学習＋SFT
 
-1. [`notebooks/02_train_ja_100m_gpu.ipynb`](notebooks/02_train_ja_100m_gpu.ipynb) を開き、ランタイムを **A100 GPU（40GB）** に設定して実行します。
-2. Google Drive 上の学習データを Colab ローカル SSD (`/content/data/ja_100m/`) にコピーして高速読み込みしつつ、チェックポイントのみ Google Drive（`ja_100m_pretrain` / `ja_100m_sft`）へ保存するため、途中切断時も `auto_resume: true` で再開できます。
-3. `configs/colab_ja_100m_pretrain.yaml` で事前学習を実行後、`RUN_SFT = True` なら続けて `configs/colab_ja_100m_sft.yaml`（`kunishou/databricks-dolly-15k-ja`、Assistant 回答部分のみ Loss 計算）でチャット化を行います。
-4. 学習セル全体が `try ... finally` で保護されており、正常終了・エラー終了にかかわらず **60 秒カウントダウン後に `google.colab.runtime.unassign()`** を実行して CU 浪費を防ぎます。
+1. [`notebooks/02_train_ja_100m_gpu.ipynb`](notebooks/02_train_ja_100m_gpu.ipynb) を開き、**T4 以外の GPU ランタイム**（L4 / A100 40GB / A100 80GB / H100 / RTX PRO 6000 等）を選択して実行します。
+2. Drive 上の `train.bin.part.*`（または `train.bin`）をローカル SSD (`/content/data/ja_100m/`) へ `cat` 結合／コピーし、`meta.json` の `train_tokens` とバイトサイズが一致することを検証します。
+3. `--auto-gpu`（YAML `auto_gpu: true`）により GPU を自動判定します：
+   - **T4 ガード**: T4 が検出された場合は `abort_on_t4: true` により警告を表示して安全終了します。
+   - **自動最適化＆有効バッチサイズ維持**: CC >= 8.0 は `bf16` + TF32 + fused AdamW + `torch.compile`、CC < 8.0（V100 等）は `fp16` + GradScaler へ自動切替。さらに異なる GPU 間でレジュームしても学習曲線が崩れないよう、有効バッチサイズ（`micro_batch_size * grad_accum_steps = 128`）を厳密に維持したまま VRAM に応じて `micro_batch_size` / `grad_accum_steps` / `grad_checkpointing` を自動調整します。
+4. **5 分ごとの安全な 2 世代チェックポイント保存**: `save_interval_minutes: 5.0` によりローカル一時領域 (`/tmp/small_llm_ckpt`) 書き出し → Drive 上 `latest.pt.tmp` へサイズ検証付き `fsync` コピー → 既存 `latest.pt` を `prev.pt` へ退避 → `latest.pt` へアトミックリネームします。再開時は `latest.pt` 破損時でも `prev.pt` に自動フォールバックし、`KeyboardInterrupt` / `SIGTERM` 受信時は緊急保存を実行します。
+5. 学習セル全体が `try ... finally` で保護されており、正常終了・エラー終了にかかわらず **60 秒カウントダウン → `drive.flush_and_unmount()` → `google.colab.runtime.unassign()`** を実行します。
 
 ### CLI から個別に実行する場合
 
@@ -149,8 +154,8 @@ python src/train_tokenizer.py --dataset KantaHayashiAI/ClimbMix-Ja --vocab-size 
 # 2. 事前学習データの作成（ローカルお試し用に 50M トークンへ制限する例）
 python src/prepare_data.py --config configs/colab_ja_100m_pretrain.yaml --tokenizer data/ja_100m/tokenizer --output-dir data/ja_100m --max-tokens 50000000
 
-# 3. 日本語事前学習（target_tokens は 2B〜4B に上書き可能）
-python src/train.py --config configs/colab_ja_100m_pretrain.yaml --data-dir data/ja_100m -o train.target_tokens=2500000000
+# 3. 日本語事前学習（GPU 自動最適化＆5分毎安全保存）
+python src/train.py --config configs/colab_ja_100m_pretrain.yaml --data-dir data/ja_100m --auto-gpu -o train.target_tokens=2500000000
 
 # 4. SFT（チャット化）
 python src/sft.py --config configs/colab_ja_100m_sft.yaml
