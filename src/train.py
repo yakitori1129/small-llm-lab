@@ -4,12 +4,16 @@ import argparse
 import inspect
 import math
 import os
+import pickle
 import random
 import re
-import shutil
+import signal
 import sys
+import threading
 import time
+import uuid
 import warnings
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -20,11 +24,21 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.config import apply_overrides, find_latest_checkpoint, load_yaml_config
+from src.config import apply_overrides, list_checkpoint_candidates, load_yaml_config
 from src.dataset import build_dataloader, load_meta
+from src.gpu_autotune import (
+    T4AbortError,
+    autotune_for_gpu,
+    detect_gpu_spec,
+    format_autotune_summary,
+)
 from src.model import ModelConfig, SmallLM
 
 _STEP_CKPT_RE = re.compile(r"^step_(\d+)\.pt$")
+
+
+class _SigtermInterrupt(BaseException):
+    """Internal exception raised when SIGTERM is received during training."""
 
 
 def set_seed(seed: int) -> None:
@@ -125,6 +139,7 @@ def configure_optimizer(
     beta1: float,
     beta2: float,
     device_type: str,
+    use_fused: bool | None = None,
 ) -> torch.optim.Optimizer:
     """Create AdamW optimizer with weight decay applied only to 2D+ tensors."""
     seen_ids: set[int] = set()
@@ -151,7 +166,10 @@ def configure_optimizer(
     extra_args: dict[str, Any] = {}
     if device_type == "cuda":
         fused_supported = "fused" in inspect.signature(torch.optim.AdamW).parameters
-        if fused_supported:
+        should_fuse = (
+            fused_supported if use_fused is None else (fused_supported and bool(use_fused))
+        )
+        if should_fuse:
             extra_args["fused"] = True
 
     return torch.optim.AdamW(
@@ -173,6 +191,44 @@ def strip_orig_mod_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _copy_file_verified_fsync(
+    src: Path,
+    dst: Path,
+    chunk_bytes: int = 8 * 1024 * 1024,
+) -> None:
+    """Stream src -> dst with flush, fsync, and exact byte-size verification."""
+    expected_size = src.stat().st_size
+    with src.open("rb") as src_f, dst.open("wb") as dst_f:
+        while True:
+            buf = src_f.read(chunk_bytes)
+            if not buf:
+                break
+            dst_f.write(buf)
+        dst_f.flush()
+        os.fsync(dst_f.fileno())
+
+    actual_size = dst.stat().st_size
+    if actual_size != expected_size:
+        dst.unlink(missing_ok=True)
+        raise OSError(
+            f"Checkpoint copy size mismatch for {dst}: "
+            f"expected {expected_size} bytes, got {actual_size} bytes."
+        )
+
+
+def _fsync_directory(directory: Path) -> None:
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def save_checkpoint(
     checkpoint_dir: str | Path,
     step: int,
@@ -182,14 +238,21 @@ def save_checkpoint(
     scaler: Any,
     config: dict[str, Any],
     keep_last: int = 3,
+    best_val_loss: float = float("inf"),
+    staging_dir: str | Path | None = "/tmp/small_llm_ckpt",
+    save_step_copy: bool = True,
 ) -> Path:
-    """Atomically save step checkpoint, update latest.pt, and prune old steps."""
+    """Safely stage checkpoint locally, verify+fsync copy to target, and rotate latest->prev."""
     ckpt_dir = Path(checkpoint_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    stage_root = Path(staging_dir) if staging_dir else ckpt_dir
+    stage_root.mkdir(parents=True, exist_ok=True)
 
     payload = {
         "step": step,
         "tokens_seen": tokens_seen,
+        "best_val_loss": float(best_val_loss),
         "model_config": raw_model.config.to_dict(),
         "model_state_dict": raw_model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -205,43 +268,75 @@ def save_checkpoint(
         },
     }
 
-    step_path = ckpt_dir / f"step_{step:07d}.pt"
-    tmp_step_path = ckpt_dir / f".step_{step:07d}.pt.tmp"
-    torch.save(payload, tmp_step_path)
-    os.replace(tmp_step_path, step_path)
-
+    staged_path = stage_root / f".ckpt_stage_{step:07d}_{uuid.uuid4().hex}.pt.tmp"
     latest_path = ckpt_dir / "latest.pt"
-    tmp_latest_path = ckpt_dir / ".latest.pt.tmp"
-    shutil.copyfile(step_path, tmp_latest_path)
-    os.replace(tmp_latest_path, latest_path)
+    prev_path = ckpt_dir / "prev.pt"
+    tmp_latest_path = ckpt_dir / "latest.pt.tmp"
 
-    if keep_last > 0:
-        step_files: list[tuple[int, Path]] = []
-        for candidate in ckpt_dir.iterdir():
-            if not candidate.is_file():
-                continue
-            match = _STEP_CKPT_RE.match(candidate.name)
-            if match:
-                step_files.append((int(match.group(1)), candidate))
-        step_files.sort(key=lambda item: item[0])
-        for _, old_path in step_files[:-keep_last]:
-            old_path.unlink(missing_ok=True)
+    try:
+        with staged_path.open("wb") as stage_f:
+            torch.save(payload, stage_f)
+            stage_f.flush()
+            os.fsync(stage_f.fileno())
 
-    return step_path
+        _copy_file_verified_fsync(staged_path, tmp_latest_path)
+        if latest_path.is_file():
+            os.replace(latest_path, prev_path)
+        os.replace(tmp_latest_path, latest_path)
+        _fsync_directory(ckpt_dir)
+
+        if not save_step_copy:
+            return latest_path
+
+        step_path = ckpt_dir / f"step_{step:07d}.pt"
+        tmp_step_path = ckpt_dir / f".step_{step:07d}.pt.tmp"
+        _copy_file_verified_fsync(staged_path, tmp_step_path)
+        os.replace(tmp_step_path, step_path)
+        _fsync_directory(ckpt_dir)
+
+        if keep_last > 0:
+            step_files: list[tuple[int, Path]] = []
+            for candidate in ckpt_dir.iterdir():
+                if not candidate.is_file():
+                    continue
+                match = _STEP_CKPT_RE.match(candidate.name)
+                if match:
+                    step_files.append((int(match.group(1)), candidate))
+            step_files.sort(key=lambda item: item[0])
+            for _, old_path in step_files[:-keep_last]:
+                old_path.unlink(missing_ok=True)
+
+        return step_path
+    finally:
+        staged_path.unlink(missing_ok=True)
 
 
-def load_checkpoint(
-    ckpt_path: str | Path,
+def _restore_from_checkpoint_dict(
+    ckpt: Any,
     raw_model: SmallLM,
     optimizer: torch.optim.Optimizer,
     scaler: Any,
     device: torch.device,
-) -> tuple[int, int]:
-    """Restore model, optimizer, scaler, step, tokens_seen, and RNG states."""
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+) -> dict[str, Any]:
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Checkpoint payload must be a dict, got {type(ckpt).__name__}")
+    for req_key in ("step", "model_state_dict", "optimizer_state_dict"):
+        if req_key not in ckpt:
+            raise KeyError(f"Checkpoint missing required key '{req_key}'")
+
+    target_fused_flags = [
+        ("fused" in group, group.get("fused")) for group in optimizer.param_groups
+    ]
     state_dict = strip_orig_mod_prefix(ckpt["model_state_dict"])
     raw_model.load_state_dict(state_dict)
     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    for group, (had_fused, target_fused) in zip(
+        optimizer.param_groups, target_fused_flags
+    ):
+        if had_fused:
+            group["fused"] = target_fused
+        else:
+            group.pop("fused", None)
 
     scaler_state = ckpt.get("scaler_state_dict")
     if scaler.is_enabled() and scaler_state is not None:
@@ -265,9 +360,80 @@ def load_checkpoint(
             and cuda_states is not None
             and len(cuda_states) == torch.cuda.device_count()
         ):
-            torch.cuda.set_rng_state_all([s.cpu() if hasattr(s, "cpu") else s for s in cuda_states])
+            torch.cuda.set_rng_state_all(
+                [s.cpu() if hasattr(s, "cpu") else s for s in cuda_states]
+            )
 
-    return int(ckpt["step"]), int(ckpt.get("tokens_seen", 0))
+    return {
+        "step": int(ckpt["step"]),
+        "tokens_seen": int(ckpt.get("tokens_seen", 0)),
+        "best_val_loss": float(ckpt.get("best_val_loss", float("inf"))),
+    }
+
+
+def load_checkpoint(
+    ckpt_path: str | Path,
+    raw_model: SmallLM,
+    optimizer: torch.optim.Optimizer,
+    scaler: Any,
+    device: torch.device,
+) -> tuple[int, int]:
+    """Restore model, optimizer, scaler, step, tokens_seen, and RNG states."""
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    restored = _restore_from_checkpoint_dict(
+        ckpt,
+        raw_model=raw_model,
+        optimizer=optimizer,
+        scaler=scaler,
+        device=device,
+    )
+    return restored["step"], restored["tokens_seen"]
+
+
+def load_checkpoint_with_fallback(
+    checkpoint_dir: str | Path,
+    raw_model: SmallLM,
+    optimizer: torch.optim.Optimizer,
+    scaler: Any,
+    device: torch.device,
+) -> dict[str, Any] | None:
+    """Try loading latest.pt, automatically falling back to prev.pt / step_*.pt on corruption."""
+    candidates = list_checkpoint_candidates(checkpoint_dir)
+    if not candidates:
+        return None
+
+    errors: list[tuple[Path, Exception]] = []
+    for candidate in candidates:
+        try:
+            ckpt = torch.load(candidate, map_location=device, weights_only=False)
+            restored = _restore_from_checkpoint_dict(
+                ckpt,
+                raw_model=raw_model,
+                optimizer=optimizer,
+                scaler=scaler,
+                device=device,
+            )
+            restored["path"] = candidate
+            return restored
+        except (
+            OSError,
+            EOFError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            pickle.UnpicklingError,
+            zipfile.BadZipFile,
+        ) as exc:
+            errors.append((candidate, exc))
+            print(
+                f"[ckpt] Warning: failed to load {candidate} ({type(exc).__name__}: {exc}); "
+                "trying fallback checkpoint..."
+            )
+
+    details = "; ".join(f"{p.name}: {e}" for p, e in errors)
+    raise RuntimeError(
+        f"All checkpoint candidates in {checkpoint_dir} failed to load: {details}"
+    )
 
 
 @torch.no_grad()
@@ -394,21 +560,54 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
         )
 
     model_cfg = ModelConfig.from_dict(model_cfg_dict)
-    device, amp_dtype, use_amp = resolve_device_and_dtype(
-        str(train_cfg.get("device", "auto")),
-        str(train_cfg.get("dtype", "bf16")),
-    )
+
+    device_str = str(train_cfg.get("device", "auto"))
+    dtype_str = str(train_cfg.get("dtype", "bf16"))
+    grad_checkpointing = bool(train_cfg.get("grad_checkpointing", False))
+    micro_batch_size = int(train_cfg.get("micro_batch_size", 16))
+    grad_accum_steps = int(train_cfg.get("grad_accum_steps", 1))
+    use_compile = bool(train_cfg.get("compile", False))
+    auto_gpu = bool(train_cfg.get("auto_gpu", False))
+    abort_on_t4 = bool(train_cfg.get("abort_on_t4", True))
+    use_fused_adamw: bool | None = None
+    use_tf32: bool | None = None
+    autotune_summary: str | None = None
+
+    if auto_gpu and (device_str == "auto" or device_str.startswith("cuda")):
+        probe_dev: torch.device | int = (
+            0 if device_str == "auto" else torch.device(device_str)
+        )
+        gpu_spec = detect_gpu_spec(probe_dev)
+        if gpu_spec is not None:
+            effective_batch_sequences = micro_batch_size * grad_accum_steps
+            tune = autotune_for_gpu(
+                gpu_spec,
+                effective_batch_sequences=effective_batch_sequences,
+                max_seq_len=model_cfg.max_seq_len,
+                abort_on_t4=abort_on_t4,
+            )
+            dtype_str = tune.dtype
+            use_tf32 = tune.tf32
+            use_fused_adamw = tune.fused_adamw
+            use_compile = tune.compile
+            micro_batch_size = tune.micro_batch_size
+            grad_accum_steps = tune.grad_accum_steps
+            grad_checkpointing = tune.grad_checkpointing
+            autotune_summary = format_autotune_summary(tune, model_cfg.max_seq_len)
+
+    device, amp_dtype, use_amp = resolve_device_and_dtype(device_str, dtype_str)
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        tf32_enabled = True if use_tf32 is None else bool(use_tf32)
+        torch.backends.cuda.matmul.allow_tf32 = tf32_enabled
+        torch.backends.cudnn.allow_tf32 = tf32_enabled
+
+    if autotune_summary is not None:
+        print(autotune_summary)
 
     raw_model = SmallLM(model_cfg)
-    grad_checkpointing = bool(train_cfg.get("grad_checkpointing", False))
     raw_model.set_gradient_checkpointing(grad_checkpointing)
     raw_model.to(device)
 
-    micro_batch_size = int(train_cfg.get("micro_batch_size", 16))
-    grad_accum_steps = int(train_cfg.get("grad_accum_steps", 1))
     tokens_per_step = micro_batch_size * grad_accum_steps * model_cfg.max_seq_len
     max_steps = resolve_max_steps(train_cfg, tokens_per_step)
     learning_rate = float(train_cfg.get("learning_rate", 3e-4))
@@ -424,10 +623,15 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
     eval_steps = int(train_cfg.get("eval_steps", 20))
     sample_interval = int(train_cfg.get("sample_interval", 200))
     save_interval = int(train_cfg.get("save_interval", 500))
+    raw_save_minutes = train_cfg.get("save_interval_minutes", 5.0)
+    save_interval_minutes = (
+        float(raw_save_minutes) if raw_save_minutes is not None else 0.0
+    )
+    save_interval_seconds = max(0.0, save_interval_minutes * 60.0)
+    staging_dir = train_cfg.get("local_ckpt_staging_dir", "/tmp/small_llm_ckpt")
     keep_last = int(train_cfg.get("keep_last_checkpoints", 3))
     checkpoint_dir = Path(train_cfg.get("checkpoint_dir", "checkpoints/run"))
     auto_resume = bool(train_cfg.get("auto_resume", True))
-    use_compile = bool(train_cfg.get("compile", False))
 
     dtype_name = str(meta["dtype"])
     pin_memory = device.type == "cuda"
@@ -467,24 +671,28 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
         beta1=beta1,
         beta2=beta2,
         device_type=device.type,
+        use_fused=use_fused_adamw,
     )
     scaler = _make_grad_scaler(device, amp_dtype)
 
     start_step = 0
     tokens_seen = 0
+    best_val_loss = float("inf")
     if auto_resume:
-        latest_ckpt = find_latest_checkpoint(checkpoint_dir)
-        if latest_ckpt is not None:
-            start_step, tokens_seen = load_checkpoint(
-                latest_ckpt,
-                raw_model=raw_model,
-                optimizer=optimizer,
-                scaler=scaler,
-                device=device,
-            )
+        restored = load_checkpoint_with_fallback(
+            checkpoint_dir,
+            raw_model=raw_model,
+            optimizer=optimizer,
+            scaler=scaler,
+            device=device,
+        )
+        if restored is not None:
+            start_step = int(restored["step"])
+            tokens_seen = int(restored["tokens_seen"])
+            best_val_loss = float(restored["best_val_loss"])
             print(
-                f"[train] Resumed from {latest_ckpt} at step={start_step}, "
-                f"tokens_seen={tokens_seen:,}"
+                f"[train] Resumed from {restored['path']} at step={start_step}, "
+                f"tokens_seen={tokens_seen:,}, best_val_loss={best_val_loss:.4f}"
             )
 
     model: torch.nn.Module = raw_model
@@ -499,7 +707,8 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
 
     print(
         f"[train] device={device} | amp_dtype={amp_dtype} | compile={use_compile} | "
-        f"grad_ckpt={grad_checkpointing}"
+        f"grad_ckpt={grad_checkpointing} | micro_batch={micro_batch_size} | "
+        f"grad_accum={grad_accum_steps}"
     )
     print(
         f"[train] params={total_params:,} ({total_params / 1e6:.2f}M) | "
@@ -529,98 +738,143 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
     window_start = time.perf_counter()
     window_tokens = 0
     window_steps = 0
+    last_save_time = time.monotonic()
 
-    while step < max_steps:
-        lr = get_lr(step, learning_rate, min_lr, warmup_steps, max_steps)
-        for group in optimizer.param_groups:
-            group["lr"] = lr
+    prev_sigterm_handler = None
+    installed_sigterm = False
+    if (
+        threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGTERM")
+    ):
+        prev_sigterm_handler = signal.getsignal(signal.SIGTERM)
 
-        optimizer.zero_grad(set_to_none=True)
-        loss_accum = 0.0
+        def _handle_sigterm(signum: int, frame: Any) -> None:
+            del signum, frame
+            raise _SigtermInterrupt("SIGTERM received during training")
 
-        for _ in range(grad_accum_steps):
-            try:
-                x, y = next(train_iter)
-            except StopIteration:
-                train_iter = iter(train_loader)
-                x, y = next(train_iter)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
 
-            x = x.to(device, non_blocking=(device.type == "cuda"))
-            y = y.to(device, non_blocking=(device.type == "cuda"))
+    try:
+        while step < max_steps:
+            lr = get_lr(step, learning_rate, min_lr, warmup_steps, max_steps)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
 
-            with torch.amp.autocast(
-                device_type=device.type,
-                dtype=amp_dtype,
-                enabled=use_amp,
+            optimizer.zero_grad(set_to_none=True)
+            loss_accum = 0.0
+
+            for _ in range(grad_accum_steps):
+                try:
+                    x, y = next(train_iter)
+                except StopIteration:
+                    train_iter = iter(train_loader)
+                    x, y = next(train_iter)
+
+                x = x.to(device, non_blocking=(device.type == "cuda"))
+                y = y.to(device, non_blocking=(device.type == "cuda"))
+
+                with torch.amp.autocast(
+                    device_type=device.type,
+                    dtype=amp_dtype,
+                    enabled=use_amp,
+                ):
+                    _, loss = model(x, y)
+                    if loss is None:
+                        raise RuntimeError("Model returned None loss when targets were provided.")
+                    scaled_loss = loss / grad_accum_steps
+
+                loss_accum += float(loss.detach().item()) / grad_accum_steps
+                scaler.scale(scaled_loss).backward()
+
+            scaler.unscale_(optimizer)
+            if grad_clip > 0.0:
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), grad_clip)
+                )
+            else:
+                grad_norm = 0.0
+
+            scaler.step(optimizer)
+            scaler.update()
+
+            step += 1
+            tokens_seen += tokens_per_step
+            window_tokens += tokens_per_step
+            window_steps += 1
+            last_loss = loss_accum
+
+            if log_interval > 0 and (step % log_interval == 0 or step == max_steps):
+                elapsed = max(1e-6, time.perf_counter() - window_start)
+                tok_per_sec = window_tokens / elapsed
+                ms_per_step = (elapsed / window_steps) * 1000.0
+                print(
+                    f"step {step:>6d}/{max_steps} | loss {last_loss:.4f} | "
+                    f"lr {lr:.2e} | grad_norm {grad_norm:.3f} | "
+                    f"{tok_per_sec:,.0f} tok/s | {ms_per_step:.1f} ms/step"
+                )
+                window_start = time.perf_counter()
+                window_tokens = 0
+                window_steps = 0
+
+            if val_loader is not None and eval_interval > 0 and (
+                step % eval_interval == 0 or step == max_steps
             ):
-                _, loss = model(x, y)
-                if loss is None:
-                    raise RuntimeError("Model returned None loss when targets were provided.")
-                scaled_loss = loss / grad_accum_steps
+                last_val_loss = evaluate(
+                    model,
+                    val_loader,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    eval_steps=eval_steps,
+                )
+                if not math.isnan(last_val_loss):
+                    best_val_loss = min(best_val_loss, last_val_loss)
+                ppl = math.exp(min(20.0, last_val_loss)) if not math.isnan(last_val_loss) else float("nan")
+                print(f"[eval] step {step:>6d} | val_loss {last_val_loss:.4f} | ppl {ppl:.2f}")
 
-            loss_accum += float(loss.detach().item()) / grad_accum_steps
-            scaler.scale(scaled_loss).backward()
+            if (
+                tokenizer is not None
+                and sample_interval > 0
+                and (step % sample_interval == 0 or step == max_steps)
+            ):
+                run_sample_generation(
+                    raw_model,
+                    tokenizer=tokenizer,
+                    sampling_cfg=sampling_cfg,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    step=step,
+                )
 
-        scaler.unscale_(optimizer)
-        if grad_clip > 0.0:
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), grad_clip)
+            should_save_step = save_interval > 0 and step % save_interval == 0
+            should_save_time = (
+                save_interval_seconds > 0.0
+                and (time.monotonic() - last_save_time) >= save_interval_seconds
             )
-        else:
-            grad_norm = 0.0
-
-        scaler.step(optimizer)
-        scaler.update()
-
-        step += 1
-        tokens_seen += tokens_per_step
-        window_tokens += tokens_per_step
-        window_steps += 1
-        last_loss = loss_accum
-
-        if log_interval > 0 and (step % log_interval == 0 or step == max_steps):
-            elapsed = max(1e-6, time.perf_counter() - window_start)
-            tok_per_sec = window_tokens / elapsed
-            ms_per_step = (elapsed / window_steps) * 1000.0
-            print(
-                f"step {step:>6d}/{max_steps} | loss {last_loss:.4f} | "
-                f"lr {lr:.2e} | grad_norm {grad_norm:.3f} | "
-                f"{tok_per_sec:,.0f} tok/s | {ms_per_step:.1f} ms/step"
-            )
-            window_start = time.perf_counter()
-            window_tokens = 0
-            window_steps = 0
-
-        if val_loader is not None and eval_interval > 0 and (
-            step % eval_interval == 0 or step == max_steps
-        ):
-            last_val_loss = evaluate(
-                model,
-                val_loader,
-                device=device,
-                amp_dtype=amp_dtype,
-                use_amp=use_amp,
-                eval_steps=eval_steps,
-            )
-            ppl = math.exp(min(20.0, last_val_loss)) if not math.isnan(last_val_loss) else float("nan")
-            print(f"[eval] step {step:>6d} | val_loss {last_val_loss:.4f} | ppl {ppl:.2f}")
-
-        if (
-            tokenizer is not None
-            and sample_interval > 0
-            and (step % sample_interval == 0 or step == max_steps)
-        ):
-            run_sample_generation(
-                raw_model,
-                tokenizer=tokenizer,
-                sampling_cfg=sampling_cfg,
-                device=device,
-                amp_dtype=amp_dtype,
-                use_amp=use_amp,
-                step=step,
-            )
-
-        if save_interval > 0 and step % save_interval == 0:
+            if should_save_step or should_save_time:
+                saved_ckpt_path = save_checkpoint(
+                    checkpoint_dir=checkpoint_dir,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    raw_model=raw_model,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    config=config,
+                    keep_last=keep_last,
+                    best_val_loss=best_val_loss,
+                    staging_dir=staging_dir,
+                    save_step_copy=should_save_step,
+                )
+                last_saved_step = step
+                last_save_time = time.monotonic()
+                reason = "step" if should_save_step else f"{save_interval_minutes:.1f}m timer"
+                print(f"[ckpt] Saved {saved_ckpt_path} ({reason})")
+    except (KeyboardInterrupt, _SigtermInterrupt) as exc:
+        signal_name = "SIGTERM" if isinstance(exc, _SigtermInterrupt) else "KeyboardInterrupt"
+        print(f"\n[ckpt] {signal_name} caught at step={step}. Saving emergency checkpoint...")
+        if step > start_step and last_saved_step != step:
             saved_ckpt_path = save_checkpoint(
                 checkpoint_dir=checkpoint_dir,
                 step=step,
@@ -630,9 +884,17 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
                 scaler=scaler,
                 config=config,
                 keep_last=keep_last,
+                best_val_loss=best_val_loss,
+                staging_dir=staging_dir,
+                save_step_copy=False,
             )
-            last_saved_step = step
-            print(f"[ckpt] Saved {saved_ckpt_path}")
+            print(f"[ckpt] Emergency checkpoint saved to {saved_ckpt_path}")
+        else:
+            print("[ckpt] No new completed steps since last checkpoint; skipping emergency save.")
+        raise
+    finally:
+        if installed_sigterm and prev_sigterm_handler is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm_handler)
 
     if step > start_step and last_saved_step != step:
         saved_ckpt_path = save_checkpoint(
@@ -644,6 +906,9 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
             scaler=scaler,
             config=config,
             keep_last=keep_last,
+            best_val_loss=best_val_loss,
+            staging_dir=staging_dir,
+            save_step_copy=True,
         )
         print(f"[ckpt] Saved final checkpoint {saved_ckpt_path}")
 
@@ -653,6 +918,7 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
         "tokens_seen": tokens_seen,
         "last_loss": last_loss,
         "val_loss": last_val_loss,
+        "best_val_loss": best_val_loss,
         "checkpoint_path": str(saved_ckpt_path) if saved_ckpt_path else None,
         "num_parameters": total_params,
     }
@@ -710,6 +976,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_false",
         help="Disable torch.compile.",
     )
+    parser.add_argument(
+        "--auto-gpu",
+        dest="auto_gpu",
+        action="store_true",
+        default=None,
+        help="Enable automatic GPU detection and batch/precision tuning.",
+    )
+    parser.add_argument(
+        "--no-auto-gpu",
+        dest="auto_gpu",
+        action="store_false",
+        help="Disable automatic GPU tuning.",
+    )
+    parser.add_argument(
+        "--abort-on-t4",
+        dest="abort_on_t4",
+        action="store_true",
+        default=None,
+        help="Abort cleanly if a T4 GPU is detected under --auto-gpu.",
+    )
+    parser.add_argument(
+        "--no-abort-on-t4",
+        dest="abort_on_t4",
+        action="store_false",
+        help="Allow running on T4 GPU (falls back to fp16).",
+    )
+    parser.add_argument(
+        "--save-interval-minutes",
+        type=float,
+        default=None,
+        help="Save checkpoint every N minutes (default: 5.0; <=0 disables).",
+    )
+    parser.add_argument(
+        "--local-ckpt-staging-dir",
+        type=str,
+        default=None,
+        help="Local staging directory before atomic copy to checkpoint_dir.",
+    )
     return parser.parse_args(argv)
 
 
@@ -738,7 +1042,25 @@ def main(argv: list[str] | None = None) -> None:
     if overrides:
         config = apply_overrides(config, overrides)
 
-    train(config)
+    train_section = config.setdefault("train", {})
+    if args.auto_gpu is not None:
+        train_section["auto_gpu"] = args.auto_gpu
+    if args.abort_on_t4 is not None:
+        train_section["abort_on_t4"] = args.abort_on_t4
+    if args.save_interval_minutes is not None:
+        train_section["save_interval_minutes"] = args.save_interval_minutes
+    if args.local_ckpt_staging_dir is not None:
+        train_section["local_ckpt_staging_dir"] = args.local_ckpt_staging_dir
+
+    try:
+        train(config)
+    except T4AbortError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
+    except _SigtermInterrupt:
+        sys.exit(143)
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 if __name__ == "__main__":

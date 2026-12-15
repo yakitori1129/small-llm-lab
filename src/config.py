@@ -65,17 +65,24 @@ def apply_overrides(config: dict[str, Any], overrides: list[str]) -> dict[str, A
     return updated
 
 
-def find_latest_checkpoint(checkpoint_dir: str | Path) -> Path | None:
-    """Locate a checkpoint file directly or find the latest checkpoint in a directory."""
+def list_checkpoint_candidates(checkpoint_dir: str | Path) -> list[Path]:
+    """Return checkpoint candidates in priority order: latest.pt -> prev.pt -> step_*.pt (desc)."""
     path = Path(checkpoint_dir)
     if path.is_file():
-        return path
+        return [path]
     if not path.is_dir():
-        return None
+        return []
 
-    latest_file = path / "latest.pt"
-    if latest_file.is_file():
-        return latest_file
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    for name in ("latest.pt", "prev.pt"):
+        fixed = path / name
+        if fixed.is_file():
+            resolved = fixed.resolve()
+            if resolved not in seen:
+                candidates.append(fixed)
+                seen.add(resolved)
 
     step_files: list[tuple[int, Path]] = []
     for candidate in path.iterdir():
@@ -85,7 +92,17 @@ def find_latest_checkpoint(checkpoint_dir: str | Path) -> Path | None:
         if match:
             step_files.append((int(match.group(1)), candidate))
 
-    if not step_files:
-        return None
-    step_files.sort(key=lambda item: item[0])
-    return step_files[-1][1]
+    step_files.sort(key=lambda item: item[0], reverse=True)
+    for _, step_path in step_files:
+        resolved = step_path.resolve()
+        if resolved not in seen:
+            candidates.append(step_path)
+            seen.add(resolved)
+
+    return candidates
+
+
+def find_latest_checkpoint(checkpoint_dir: str | Path) -> Path | None:
+    """Locate a checkpoint file directly or find the latest checkpoint in a directory."""
+    candidates = list_checkpoint_candidates(checkpoint_dir)
+    return candidates[0] if candidates else None

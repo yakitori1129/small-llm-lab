@@ -31,12 +31,17 @@ model:
 
 train:
   device: auto
+  # L4 / A100 40GB / A100 80GB / H100 / RTX PRO 6000 等を自動検出し、
+  # 有効バッチサイズ (micro_batch_size * grad_accum_steps) を維持したまま最適化
+  auto_gpu: true
+  # T4 検出時は安全にエラー停止（実験で続行したい場合は false）
+  abort_on_t4: true
   dtype: bf16
   compile: true
   grad_checkpointing: false
   micro_batch_size: 32
   grad_accum_steps: 4
-  # 1 step = 32 * 4 * 1024 = 131,072 tokens
+  # 1 step = 128 seqs * 1024 tokens = 131,072 tokens
   # 2.5B tokens -> 約 19,074 steps（2B〜4B に合わせて変更可）
   target_tokens: 2500000000
   # max_steps を明示した場合は target_tokens より優先されます
@@ -54,6 +59,9 @@ train:
   eval_steps: 50
   sample_interval: 500
   save_interval: 1000
+  # ステップ間隔に加えて 5 分ごとにローカル一時書き出し -> Drive へ 2 世代安全保存
+  save_interval_minutes: 5.0
+  local_ckpt_staging_dir: /tmp/small_llm_ckpt
   keep_last_checkpoints: 3
   # 中断しても再開できるようチェックポイントは Google Drive 上に保存
   checkpoint_dir: /content/drive/MyDrive/small-llm-lab/checkpoints/ja_100m_pretrain
