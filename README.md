@@ -28,6 +28,7 @@ small-llm-lab/
 │   ├── chat_format.py              # チャット特殊トークン＆Loss Masking 共通定義
 │   ├── config.py                   # YAML 読み込み・CLI 上書き・候補 ckpt 探索
 │   ├── dataset.py                  # numpy.memmap 低 RAM データローダー
+│   ├── eval_ja.py                  # 日本語評価（BPB / PPL / JCommonsenseQA / モデル比較）
 │   ├── generate.py                 # チェックポイントからの推論 CLI
 │   ├── gpu_autotune.py             # GPU 自動検出・T4 ガード・バッチ自動最適化
 │   ├── prepare_data.py             # ストリーミングデータ前処理
@@ -41,7 +42,8 @@ small-llm-lab/
 ├── tests/
 │   ├── test_smoke.py               # 既存英語・共通スモークテスト
 │   ├── test_ja_sft.py              # 日本語トークナイザー・SFT・Chat テスト
-│   └── test_gpu_autotune_and_safe_ckpt.py # GPU 自動最適化・5分保存・2世代復旧テスト
+│   ├── test_gpu_autotune_and_safe_ckpt.py # GPU 自動最適化・5分保存・2世代復旧テスト
+│   └── test_eval_ja.py             # BPB / JCommonsenseQA / 比較テーブルテスト
 ├── requirements.txt
 └── README.md
 ```
@@ -167,7 +169,40 @@ python src/chat.py --checkpoint checkpoints/ja_100m_sft --prompt "日本の四�
 
 ---
 
-## 4. テストの実行
+## 4. 日本語性能評価（BPB / PPL / JCommonsenseQA）
+
+蒸留・MoE・MTP 等の実験で客観的なベースライン比較を行うため、`src/eval_ja.py` で以下を計測し、`eval_results/<name>.json` へ保存します。
+
+- **BPB（Bits Per Byte）＆ Perplexity**: 学習に使っていない `wikimedia/wikipedia` (`20231101.ja`) の先頭固定件数（デフォルト `--bpb-docs 200`、または `--bpb-text-file` でローカルファイル指定）を評価し、トークナイザー非依存の指標 $\text{BPB} = \text{total\_nll\_nats} / (\ln(2) \cdot \text{total\_utf8\_bytes})$ を算出します。
+- **JCommonsenseQA（5 択）**: `sbintuitions/JCommonsenseQA` (`validation`) に対し、選択肢部分の条件付き対数確率から `acc_raw`（合計対数確率）と `acc_norm`（UTF-8 バイト長またはトークン長で正規化）、およびランダム基準（20.0%）との差分を表示します。
+
+```bash
+# 単一チェックポイントの評価（eval_results/ja_100m_base.json に保存）
+python src/eval_ja.py \
+  --checkpoint checkpoints/ja_100m_pretrain/latest.pt \
+  --tokenizer data/ja_100m/tokenizer \
+  --name ja_100m_base
+
+# 軽量・ローカルテキスト評価の例
+python src/eval_ja.py \
+  --checkpoint checkpoints/ja_100m_pretrain/latest.pt \
+  --bpb-text-file path/to/eval_ja.txt \
+  --bpb-docs 50 \
+  --jcqa-max-samples 200 \
+  --name ja_100m_quick
+
+# 複数チェックポイントの一括評価＆一覧比較テーブル表示
+python src/eval_ja.py \
+  --checkpoint checkpoints/ja_100m_base/latest.pt checkpoints/ja_100m_moe/latest.pt \
+  --name ja_100m_base ja_100m_moe
+
+# 保存済み JSON 結果からの比較テーブル表示
+python src/eval_ja.py --compare eval_results/
+```
+
+---
+
+## 5. テストの実行
 
 CPU のみ・ネットワーク不要で数秒以内に完了するスモークテストが含まれています。
 
