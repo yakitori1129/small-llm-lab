@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -32,6 +33,7 @@ class AutoTuneResult:
     effective_batch_sequences: int
     grad_checkpointing: bool
     tier: str
+    world_size: int = 1
 
 
 def detect_gpu_spec(device: torch.device | int = 0) -> GpuSpec | None:
@@ -69,14 +71,39 @@ def _pick_micro_batch_and_accum(
     return 1, effective_batch_sequences
 
 
+def adjust_batch_for_world_size(
+    micro_batch_size: int,
+    grad_accum_steps: int,
+    world_size: int,
+) -> tuple[int, int]:
+    """Adjust per-rank (micro_batch_size, grad_accum_steps) to keep global batch size under DDP."""
+    if world_size < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size}")
+    if world_size == 1:
+        return micro_batch_size, grad_accum_steps
+
+    effective = micro_batch_size * grad_accum_steps
+    if grad_accum_steps >= world_size and grad_accum_steps % world_size == 0:
+        return micro_batch_size, grad_accum_steps // world_size
+    if effective >= world_size and effective % world_size == 0:
+        per_rank = effective // world_size
+        return _pick_micro_batch_and_accum(per_rank, micro_batch_size)
+    return micro_batch_size, max(1, math.ceil(grad_accum_steps / world_size))
+
+
 def autotune_for_gpu(
     spec: GpuSpec,
     effective_batch_sequences: int,
     max_seq_len: int = 1024,
     abort_on_t4: bool = True,
+    world_size: int = 1,
 ) -> AutoTuneResult:
-    """Compute optimal precision, compile, and batch split for the detected GPU."""
-    if "T4" in spec.name.upper() and abort_on_t4:
+    """Compute optimal precision, compile, and batch split for the detected GPU and DDP world_size."""
+    if world_size < 1:
+        raise ValueError(f"world_size must be >= 1, got {world_size}")
+
+    is_t4 = "T4" in spec.name.upper()
+    if is_t4 and abort_on_t4:
         raise T4AbortError(
             f"[auto_gpu] T4 GPU が検出されました ({spec.name}, {spec.total_vram_gb:.1f} GiB)。\n"
             "  T4 は bf16 非対応かつ 100M 事前学習には低速なため、abort_on_t4=True により安全終了します。\n"
@@ -85,16 +112,16 @@ def autotune_for_gpu(
         )
 
     supports_ampere_plus = spec.compute_capability >= (8, 0)
-    if supports_ampere_plus:
-        dtype = "bf16"
-        tf32 = True
-        fused_adamw = True
-        use_compile = True
-    else:
+    if is_t4 or not supports_ampere_plus:
         dtype = "fp16"
         tf32 = False
         fused_adamw = False
         use_compile = False
+    else:
+        dtype = "bf16"
+        tf32 = True
+        fused_adamw = True
+        use_compile = True
 
     vram_gb = spec.total_vram_gb
     if vram_gb >= 70.0:
@@ -118,11 +145,20 @@ def autotune_for_gpu(
         base_target_mb = 4
         grad_checkpointing = True
 
+    if is_t4:
+        grad_checkpointing = True
+
+    if effective_batch_sequences % world_size == 0:
+        per_rank_sequences = effective_batch_sequences // world_size
+    else:
+        per_rank_sequences = max(1, math.ceil(effective_batch_sequences / world_size))
+
     scaled_target_mb = max(1, (base_target_mb * 1024) // max(1, int(max_seq_len)))
     micro_batch_size, grad_accum_steps = _pick_micro_batch_and_accum(
-        effective_batch_sequences=effective_batch_sequences,
+        effective_batch_sequences=per_rank_sequences,
         target_micro_batch=scaled_target_mb,
     )
+    actual_effective = micro_batch_size * grad_accum_steps * world_size
 
     return AutoTuneResult(
         gpu=spec,
@@ -132,9 +168,10 @@ def autotune_for_gpu(
         compile=use_compile,
         micro_batch_size=micro_batch_size,
         grad_accum_steps=grad_accum_steps,
-        effective_batch_sequences=effective_batch_sequences,
+        effective_batch_sequences=actual_effective,
         grad_checkpointing=grad_checkpointing,
         tier=tier,
+        world_size=world_size,
     )
 
 
@@ -142,11 +179,12 @@ def format_autotune_summary(result: AutoTuneResult, max_seq_len: int) -> str:
     """Format a readable single-block summary of GPU auto-tuning decisions."""
     cc_major, cc_minor = result.gpu.compute_capability
     tokens_per_step = result.effective_batch_sequences * max_seq_len
+    world_suffix = f" | world_size={result.world_size}" if result.world_size > 1 else ""
     lines = [
         "================ [auto_gpu] GPU Auto-Tune Summary ================",
         f"  GPU              : {result.gpu.name} (CC {cc_major}.{cc_minor}, {result.gpu.total_vram_gb:.1f} GiB, tier={result.tier})",
         f"  Precision / Speed: dtype={result.dtype} | TF32={result.tf32} | fused_adamw={result.fused_adamw} | compile={result.compile}",
-        f"  Batch / Memory   : micro_batch={result.micro_batch_size} | grad_accum={result.grad_accum_steps} | grad_ckpt={result.grad_checkpointing}",
+        f"  Batch / Memory   : micro_batch={result.micro_batch_size} | grad_accum={result.grad_accum_steps} | grad_ckpt={result.grad_checkpointing}{world_suffix}",
         f"  Effective Batch  : {result.effective_batch_sequences} seqs/step ({tokens_per_step:,} tokens/step @ seq_len={max_seq_len})",
         "==================================================================",
     ]

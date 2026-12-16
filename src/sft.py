@@ -27,8 +27,10 @@ from src.config import apply_overrides, find_latest_checkpoint, load_yaml_config
 from src.model import ModelConfig, SmallLM
 from src.train import (
     _make_grad_scaler,
+    append_metrics_jsonl,
     configure_optimizer,
     evaluate,
+    format_duration,
     get_lr,
     load_checkpoint,
     resolve_device_and_dtype,
@@ -152,7 +154,7 @@ def run_sft_sample_generation(
     top_k = sampling_cfg.get("top_k", 40)
     top_p = sampling_cfg.get("top_p", 0.9)
 
-    print(f"\n--- SFT Sample Chat @ step {step} ---")
+    print(f"\n--- SFT Sample Chat @ step {step} ---", flush=True)
     for prompt in prompts:
         prompt_ids = build_chat_prompt_ids(
             tokenizer,
@@ -182,7 +184,7 @@ def run_sft_sample_generation(
                 break
             clean_tokens.append(tid)
         reply = tokenizer.decode(clean_tokens, skip_special_tokens=True).strip()
-        print(f"[User] {prompt}\n[Assistant] {reply}\n")
+        print(f"[User] {prompt}\n[Assistant] {reply}\n", flush=True)
 
 
 def sft_train(
@@ -375,16 +377,17 @@ def sft_train(
             )
             print(
                 f"[sft] Resumed SFT from {latest_sft_ckpt} at step={start_step}, "
-                f"tokens_seen={tokens_seen:,}"
+                f"tokens_seen={tokens_seen:,}",
+                flush=True,
             )
         else:
-            print(f"[sft] Initialized weights from pretrained checkpoint: {resolved_init}")
+            print(f"[sft] Initialized weights from pretrained checkpoint: {resolved_init}", flush=True)
     else:
-        print(f"[sft] Initialized weights from pretrained checkpoint: {resolved_init}")
+        print(f"[sft] Initialized weights from pretrained checkpoint: {resolved_init}", flush=True)
 
     model: torch.nn.Module = raw_model
     if use_compile:
-        print("[sft] Compiling model with torch.compile...")
+        print("[sft] Compiling model with torch.compile...", flush=True)
         model = torch.compile(raw_model)
 
     save_cfg = dict(config)
@@ -394,7 +397,8 @@ def sft_train(
     print(
         f"[sft] device={device} | amp_dtype={amp_dtype} | params={total_params:,} | "
         f"train_examples={len(train_examples):,} | val_examples={len(val_examples):,} | "
-        f"skipped={skipped_examples:,} | max_steps={max_steps:,}"
+        f"skipped={skipped_examples:,} | max_steps={max_steps:,}",
+        flush=True,
     )
 
     model.train()
@@ -405,7 +409,8 @@ def sft_train(
     saved_ckpt_path: Path | None = None
     last_saved_step = start_step if start_step > 0 else -1
 
-    window_start = time.perf_counter()
+    run_start_perf = time.perf_counter()
+    window_start = run_start_perf
     window_tokens = 0
     window_steps = 0
 
@@ -460,15 +465,38 @@ def sft_train(
         last_loss = loss_accum
 
         if log_interval > 0 and (step % log_interval == 0 or step == max_steps):
-            elapsed = max(1e-6, time.perf_counter() - window_start)
+            now_perf = time.perf_counter()
+            elapsed = max(1e-6, now_perf - window_start)
+            elapsed_total = max(0.0, now_perf - run_start_perf)
+            steps_done_in_run = max(1, step - start_step)
+            avg_sec_per_step = elapsed_total / steps_done_in_run
+            eta_sec = max(0.0, (max_steps - step) * avg_sec_per_step)
             tok_per_sec = window_tokens / elapsed
             ms_per_step = (elapsed / window_steps) * 1000.0
             print(
                 f"[sft] step {step:>6d}/{max_steps} | loss {last_loss:.4f} | "
                 f"lr {lr:.2e} | grad_norm {grad_norm:.3f} | "
-                f"{tok_per_sec:,.0f} tok/s | {ms_per_step:.1f} ms/step"
+                f"{tok_per_sec:,.0f} tok/s | {ms_per_step:.1f} ms/step | "
+                f"elapsed {format_duration(elapsed_total)} | eta {format_duration(eta_sec)}",
+                flush=True,
             )
-            window_start = time.perf_counter()
+            append_metrics_jsonl(
+                checkpoint_dir,
+                {
+                    "event": "sft_train",
+                    "step": step,
+                    "max_steps": max_steps,
+                    "tokens_seen": tokens_seen,
+                    "loss": last_loss,
+                    "lr": lr,
+                    "grad_norm": grad_norm,
+                    "tok_per_sec": tok_per_sec,
+                    "ms_per_step": ms_per_step,
+                    "elapsed_sec": elapsed_total,
+                    "eta_sec": eta_sec,
+                },
+            )
+            window_start = now_perf
             window_tokens = 0
             window_steps = 0
 
@@ -488,7 +516,24 @@ def sft_train(
                 if not math.isnan(last_val_loss)
                 else float("nan")
             )
-            print(f"[sft eval] step {step:>6d} | val_loss {last_val_loss:.4f} | ppl {ppl:.2f}")
+            elapsed_total = max(0.0, time.perf_counter() - run_start_perf)
+            print(
+                f"[sft eval] step {step:>6d} | val_loss {last_val_loss:.4f} | ppl {ppl:.2f} | "
+                f"elapsed {format_duration(elapsed_total)}",
+                flush=True,
+            )
+            append_metrics_jsonl(
+                checkpoint_dir,
+                {
+                    "event": "sft_eval",
+                    "step": step,
+                    "max_steps": max_steps,
+                    "tokens_seen": tokens_seen,
+                    "val_loss": last_val_loss,
+                    "ppl": ppl,
+                    "elapsed_sec": elapsed_total,
+                },
+            )
 
         if sample_interval > 0 and (step % sample_interval == 0 or step == max_steps):
             run_sft_sample_generation(
@@ -513,7 +558,7 @@ def sft_train(
                 keep_last=keep_last,
             )
             last_saved_step = step
-            print(f"[sft ckpt] Saved {saved_ckpt_path}")
+            print(f"[sft ckpt] Saved {saved_ckpt_path}", flush=True)
 
     if step > start_step and last_saved_step != step:
         saved_ckpt_path = save_checkpoint(
@@ -526,7 +571,7 @@ def sft_train(
             config=save_cfg,
             keep_last=keep_last,
         )
-        print(f"[sft ckpt] Saved final checkpoint {saved_ckpt_path}")
+        print(f"[sft ckpt] Saved final checkpoint {saved_ckpt_path}", flush=True)
 
     return {
         "start_step": start_step,
