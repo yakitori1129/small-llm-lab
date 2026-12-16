@@ -15,35 +15,40 @@ PyTorch でゼロから小型 LLM（Dense Transformer）を事前学習するた
 ```text
 small-llm-lab/
 ├── configs/
-│   ├── local_3060_12gb.yaml        # ローカル検証用（約 20M パラメータ）
-│   ├── colab_a100_40gb.yaml        # Google Colab A100 本番用（約 100M パラメータ）
-│   ├── colab_ja_100m_pretrain.yaml # 日本語 100M 事前学習用（ClimbMix-Ja）
-│   └── colab_ja_100m_sft.yaml      # 日本語 100M SFT 用（databricks-dolly-15k-ja）
+│   ├── local_3060_12gb.yaml          # ローカル検証用（約 20M パラメータ）
+│   ├── colab_a100_40gb.yaml          # Google Colab A100 本番用（約 100M パラメータ）
+│   ├── colab_ja_100m_pretrain.yaml   # 日本語 100M 事前学習用（ClimbMix-Ja）
+│   ├── colab_ja_100m_sft.yaml        # 日本語 100M SFT 用（databricks-dolly-15k-ja）
+│   └── kaggle_ja_100m_anneal_t4x2.yaml # Kaggle T4×2 DDP 仕上げ継続学習（Annealing）用
 ├── notebooks/
-│   ├── train_colab.ipynb           # 英語 TinyStories 用ランチャー
-│   ├── 01_prepare_ja_data_cpu.ipynb # [CPU] 日本語 32k トークナイザー＆前処理（分割安全転送）
-│   └── 02_train_ja_100m_gpu.ipynb   # [GPU] 全 Colab GPU 自動最適化 事前学習＆SFT
+│   ├── train_colab.ipynb             # 英語 TinyStories 用ランチャー
+│   ├── 01_prepare_ja_data_cpu.ipynb  # [CPU] 日本語 32k トークナイザー＆前処理（分割安全転送）
+│   ├── 02_train_ja_100m_gpu.ipynb    # [GPU] 全 Colab GPU 自動最適化 事前学習＆SFT
+│   └── 03_anneal_kaggle_t4x2.ipynb   # [Kaggle T4×2] DDP 仕上げ継続学習＋HF Hub 自動同期
 ├── src/
-│   ├── chat.py                     # SFT 済みモデルの対話 CLI
+│   ├── chat.py                       # SFT 済みモデルの対話 CLI
 │   ├── chat_format.py              # チャット特殊トークン＆Loss Masking 共通定義
-│   ├── config.py                   # YAML 読み込み・CLI 上書き・候補 ckpt 探索
-│   ├── dataset.py                  # numpy.memmap 低 RAM データローダー
+│   ├── config.py                     # YAML 読み込み・CLI 上書き・候補 ckpt 探索
+│   ├── dataset.py                  # numpy.memmap 低 RAM データローダー（DDP 対応）
 │   ├── eval_ja.py                  # 日本語評価（BPB / PPL / JCommonsenseQA / モデル比較）
-│   ├── generate.py                 # チェックポイントからの推論 CLI
-│   ├── gpu_autotune.py             # GPU 自動検出・T4 ガード・バッチ自動最適化
-│   ├── prepare_data.py             # ストリーミングデータ前処理
-│   ├── sft.py                      # SFT（チャット化）学習スクリプト
-│   ├── train.py                    # 共通事前学習スクリプト（5分毎安全保存・緊急保存対応）
-│   ├── train_tokenizer.py          # 日本語 32k BPE トークナイザー学習
+│   ├── generate.py                   # チェックポイントからの推論 CLI
+│   ├── gpu_autotune.py               # GPU 自動検出・T4 ガード・DDP バッチ自動最適化
+│   ├── hf_sync.py                    # Hugging Face Hub Private Repo 自動バックアップ＆レジューム
+│   ├── prepare_anneal_data.py        # 仕上げ学習用データ混合前処理（ClimbMix-Ja/Wiki/対話）
+│   ├── prepare_data.py               # ストリーミングデータ前処理
+│   ├── sft.py                        # SFT（チャット化）学習スクリプト（metrics.jsonl 出力）
+│   ├── train.py                      # 共通事前学習スクリプト（DDP / --init-from / --max-wall-minutes）
+│   ├── train_tokenizer.py            # 日本語 32k BPE トークナイザー学習
 │   └── model/
-│       ├── config.py               # ModelConfig
-│       ├── layers.py               # RMSNorm, RoPE, CausalSelfAttention, MLP, TransformerBlock
-│       └── transformer.py          # SmallLM
+│       ├── config.py                 # ModelConfig
+│       ├── layers.py                 # RMSNorm, RoPE, CausalSelfAttention, MLP, TransformerBlock
+│       └── transformer.py            # SmallLM
 ├── tests/
-│   ├── test_smoke.py               # 既存英語・共通スモークテスト
-│   ├── test_ja_sft.py              # 日本語トークナイザー・SFT・Chat テスト
+│   ├── test_smoke.py                 # 既存英語・共通スモークテスト
+│   ├── test_ja_sft.py                # 日本語トークナイザー・SFT・Chat テスト
 │   ├── test_gpu_autotune_and_safe_ckpt.py # GPU 自動最適化・5分保存・2世代復旧テスト
-│   └── test_eval_ja.py             # BPB / JCommonsenseQA / 比較テーブルテスト
+│   ├── test_eval_ja.py               # BPB / JCommonsenseQA / 比較テーブルテスト
+│   └── test_kaggle_ddp_anneal.py     # Kaggle DDP・Annealing・HF 同期・リアルタイムログテスト
 ├── requirements.txt
 └── README.md
 ```
@@ -202,7 +207,50 @@ python src/eval_ja.py --compare eval_results/
 
 ---
 
-## 5. テストの実行
+## 5. Kaggle Notebooks（T4 × 2 DDP）での仕上げ継続学習（Annealing）
+
+Colab 等で事前学習した日本語 100M ベースモデルに対して、Kaggle Notebooks の無料 GPU（**T4 × 2 枚・PyTorch DDP 並列**）で高品質データ混合（`ClimbMix-Ja` 40% + 日本語 Wikipedia 30% + `japanese-magpie-sft-100k` 30%）による仕上げ継続学習（Mid-training / Annealing）を実行できます。
+
+### Kaggle 側の事前準備
+
+1. **Notebook 設定**: Kaggle Notebook を開き、右ペインの **Settings** から以下を設定します。
+   - **Accelerator**: `GPU T4 x2`
+   - **Internet**: `ON`
+2. **Kaggle Secrets への `HF_TOKEN` 登録（任意・推奨）**:
+   - Hugging Face の Write 権限付きアクセストークンを用意し、Kaggle Notebook 上部メニューの **Add-ons → Secrets → Add a new secret** から Label: `HF_TOKEN` として登録してチェックをオンにします（未設定でもローカル `/kaggle/working/` 保存でそのまま動作します）。
+   - `HF_TOKEN` と `--hf-repo-id`（例：`yakitori1129/ja-100m-anneal`）が有効な場合、Private リポジトリが自動作成され、起動時の `latest.pt` 自動ダウンロード復元および 20 分ごと・終了時・中断時の自動バックアップが有効になります（通信エラー時は警告のみで学習は継続します）。
+3. **ベースモデルの用意**: [`notebooks/03_anneal_kaggle_t4x2.ipynb`](notebooks/03_anneal_kaggle_t4x2.ipynb) を実行し、セル内の `BASE_HF_REPO_ID`（または Kaggle Dataset の `BASE_KAGGLE_INPUT_DIR`）を指定すると、既存の 32k `tokenizer/` とベースモデル `latest.pt` を取得してそのまま Annealing を開始できます。
+
+### CLI での実行例（2 GPU DDP）
+
+```bash
+# 1. 高品質混合データ（デフォルト 0.3B トークン）の作成
+python src/prepare_anneal_data.py \
+  --tokenizer /kaggle/working/tokenizer \
+  --output-dir /kaggle/working/data/ja_100m_anneal \
+  --max-tokens 300000000 \
+  --general-ratio 0.4 \
+  --wiki-ratio 0.3 \
+  --dialogue-ratio 0.3
+
+# 2. T4 × 2 DDP 並列で仕上げ継続学習（--init-from で重みのみ復元、660 分で安全自主終了）
+torchrun --standalone --nproc_per_node=2 src/train.py \
+  --config configs/kaggle_ja_100m_anneal_t4x2.yaml \
+  --init-from /kaggle/working/base_ckpt/latest.pt \
+  --auto-gpu \
+  --no-abort-on-t4 \
+  --max-wall-minutes 660 \
+  --hf-repo-id yakitori1129/ja-100m-anneal
+```
+
+- **DDP ＆ T4 自動フォールバック**: `torchrun`（`WORLD_SIZE=2`）時は `rank 0` のみがログ出力・評価・チェックポイント保存・HF Hub アップロードを行い、グローバル有効バッチサイズ（`micro_batch * grad_accum * world_size = 128`）を維持したまま `grad_accum_steps` を自動分割します。`--no-abort-on-t4` 時は自動で `fp16` + `GradScaler`、`compile: false`、`grad_checkpointing: true` が選択されます。
+- **`--init-from` vs `auto_resume`**: `checkpoint_dir` に `latest.pt` / `prev.pt`（または HF Hub 上にバックアップ）が既に存在する場合は `auto_resume: true` によるレジュームが優先され、初回起動時のみ `--init-from` の重み（`step=0`, `tokens_seen=0`, 新規 Optimizer & 低め Cosine LR `1e-4 -> 1e-5`）で開始します。
+- **`--max-wall-minutes 660`**: Kaggle の 12 時間強制終了前にステップ区切りで最新チェックポイントを保存・同期し、終了コード `0` で綺麗に終了します。
+- **リアルタイムログ ＆ `metrics.jsonl`**: 全進捗ログに `flush=True` を適用し、`notebooks/02_train_ja_100m_gpu.ipynb` および `notebooks/03_anneal_kaggle_t4x2.ipynb` は `PYTHONUNBUFFERED=1` ＋ `subprocess.Popen(..., bufsize=1)` でセル出力へ 1 行ずつリアルタイム表示します。各ステップ・評価指標は `<checkpoint_dir>/metrics.jsonl` にも追記保存されます。
+
+---
+
+## 6. テストの実行
 
 CPU のみ・ネットワーク不要で数秒以内に完了するスモークテストが含まれています。
 

@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
+from torch.utils.data.distributed import DistributedSampler
 
 
 def load_meta(data_dir: str | Path) -> dict[str, Any]:
@@ -91,14 +92,40 @@ def build_dataloader(
     pin_memory: bool = False,
     drop_last: bool = True,
     stride: int | None = None,
+    distributed: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
+    seed: int = 42,
 ) -> DataLoader[tuple[torch.Tensor, torch.Tensor]]:
-    """Build a DataLoader over a memmap token file."""
+    """Build a DataLoader over a memmap token file (supports optional DDP sampler)."""
     dataset = MemmapTokenDataset(
         bin_path=bin_path,
         dtype=dtype,
         seq_len=seq_len,
         stride=stride,
     )
+    if distributed and world_size > 1:
+        effective_drop_last = drop_last and (len(dataset) >= batch_size * world_size)
+        sampler: DistributedSampler[tuple[torch.Tensor, torch.Tensor]] | None = (
+            DistributedSampler(
+                dataset,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=shuffle,
+                seed=seed,
+                drop_last=effective_drop_last,
+            )
+        )
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            sampler=sampler,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=effective_drop_last,
+        )
+
     effective_drop_last = drop_last and (len(dataset) >= batch_size)
     return DataLoader(
         dataset,
