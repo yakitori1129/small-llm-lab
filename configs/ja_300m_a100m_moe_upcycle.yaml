@@ -1,0 +1,90 @@
+# 300M-A100M 日本語 MoE（Shared Expert + ALF-LB）+ MTP + Muon/AdamW 継続学習設定
+# Dense 100M (ja_100m_anneal_v2) から src/upcycle.py で変換したチェックポイントを元に継続学習します。
+# 総パラメータ: 約 289.3M / 推論時活性パラメータ: 約 126.1M（非Embedding 活性: 約 101.5M）
+
+seed: 42
+
+data:
+  data_dir: /tmp/ja_moe_data
+  tokenizer_name: /tmp/ja_moe_data/tokenizer
+  val_ratio: 0.005
+  max_tokens: 1000000000
+
+model:
+  vocab_size: 32000
+  d_model: 768
+  n_layers: 12
+  n_heads: 12
+  n_kv_heads: 4
+  mlp_hidden_dim: 2048
+  max_seq_len: 1024
+  rope_theta: 10000.0
+  norm_eps: 1.0e-6
+  dropout: 0.0
+  tie_word_embeddings: true
+  # Layer 0 は Dense のまま残し、Layer 1..11 を細粒度 MoE 化（d_expert=1024）
+  use_moe: true
+  moe_start_layer: 1
+  num_shared_experts: 1
+  num_routed_experts: 8
+  moe_top_k: 2
+  moe_expert_ffn_mult: 0.5
+  routed_scaling_factor: 1.084652
+  alf_lb_bias_lr: 1.0e-3
+  alf_lb_bias_clip: 16.0
+  router_z_loss_coef: 1.0e-4
+  # 学習時のみ 2 トークン先 (t+2) を予測する軽量 MTP ヘッド 1 層
+  num_mtp_heads: 1
+  mtp_loss_weight: 0.3
+
+train:
+  device: auto
+  # Colab (A100/L4/H100 等) では自動最適化・T4 ガード有効、Kaggle (T4x2) では --no-abort-on-t4 で併用
+  auto_gpu: true
+  abort_on_t4: true
+  dtype: bf16
+  compile: false
+  grad_checkpointing: true
+  # グローバル有効バッチサイズ = 128 seqs (131,072 tok/step) -> auto_gpu / DDP で自動分割維持
+  micro_batch_size: 8
+  grad_accum_steps: 16
+  target_tokens: 1000000000
+  max_steps: null
+  # ハイブリッド Muon（2D Hidden 行列直交化）＋ AdamW（Embedding / LM Head / Router / 1D Norm）
+  optimizer: muon_adamw
+  learning_rate: 1.5e-4
+  min_lr: 1.5e-5
+  muon_lr: 1.0e-3
+  muon_momentum: 0.95
+  muon_nesterov: true
+  muon_ns_steps: 5
+  warmup_steps: 200
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  num_workers: 2
+  log_interval: 10
+  eval_interval: 200
+  eval_steps: 30
+  sample_interval: 200
+  save_interval: 500
+  save_interval_minutes: 10.0
+  local_ckpt_staging_dir: /tmp/small_llm_ckpt
+  keep_last_checkpoints: 2
+  max_wall_minutes: null
+  init_from: null
+  hf_repo_id: null
+  hf_upload_interval_minutes: 20.0
+  checkpoint_dir: /tmp/checkpoints/ja_300m_a100m_moe
+  auto_resume: true
+
+sampling:
+  prompts:
+    - "日本の四季には"
+    - "人工知能とは、"
+    - "<|user|>日本の首都はどこですか？<|eos|><|assistant|>"
+  max_new_tokens: 96
+  temperature: 0.8
+  top_k: 50
+  top_p: 0.95

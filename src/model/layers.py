@@ -135,14 +135,15 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     """Independent SwiGLU feed-forward block (swap-ready for MoE experiments)."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, hidden_dim: int | None = None) -> None:
         super().__init__()
-        hidden_dim = config.mlp_hidden_dim
-        if hidden_dim is None:
-            raise ValueError("ModelConfig.mlp_hidden_dim must be resolved")
-        self.gate_proj = nn.Linear(config.d_model, hidden_dim, bias=False)
-        self.up_proj = nn.Linear(config.d_model, hidden_dim, bias=False)
-        self.down_proj = nn.Linear(hidden_dim, config.d_model, bias=False)
+        resolved_hidden = hidden_dim if hidden_dim is not None else config.mlp_hidden_dim
+        if resolved_hidden is None or resolved_hidden <= 0:
+            raise ValueError("ModelConfig.mlp_hidden_dim must be resolved and positive")
+        self.hidden_dim = int(resolved_hidden)
+        self.gate_proj = nn.Linear(config.d_model, self.hidden_dim, bias=False)
+        self.up_proj = nn.Linear(config.d_model, self.hidden_dim, bias=False)
+        self.down_proj = nn.Linear(self.hidden_dim, config.d_model, bias=False)
         self.dropout = nn.Dropout(config.dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -165,7 +166,18 @@ class TransformerBlock(nn.Module):
         self.ffn_norm = RMSNorm(config.d_model, eps=config.norm_eps)
         self.mlp = mlp if mlp is not None else mlp_cls(config)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        track_aux: bool = True,
+    ) -> torch.Tensor:
         x = x + self.attn(self.attn_norm(x), cos, sin)
-        x = x + self.mlp(self.ffn_norm(x))
+        normed = self.ffn_norm(x)
+        if getattr(self.mlp, "accepts_track_aux", False):
+            ffn_out = self.mlp(normed, track_aux=track_aux)
+        else:
+            ffn_out = self.mlp(normed)
+        x = x + ffn_out
         return x

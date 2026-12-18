@@ -20,6 +20,22 @@ class ModelConfig:
     dropout: float = 0.0
     tie_word_embeddings: bool = True
 
+    # MoE (fine-grained Shared Expert + ALF-LB + optional Z-loss)
+    use_moe: bool = False
+    moe_start_layer: int = 1
+    num_shared_experts: int = 1
+    num_routed_experts: int = 8
+    moe_top_k: int = 2
+    moe_expert_ffn_mult: float = 0.5
+    routed_scaling_factor: float = 1.0
+    alf_lb_bias_lr: float = 1e-3
+    alf_lb_bias_clip: float = 16.0
+    router_z_loss_coef: float = 0.0
+
+    # MTP (Multi-Token Prediction)
+    num_mtp_heads: int = 0
+    mtp_loss_weight: float = 0.3
+
     def __post_init__(self) -> None:
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
@@ -56,9 +72,58 @@ class ModelConfig:
                 f"head_dim ({self.head_dim}) must be even for RoPE"
             )
 
+        if self.num_mtp_heads < 0:
+            raise ValueError(f"num_mtp_heads must be >= 0, got {self.num_mtp_heads}")
+        if self.mtp_loss_weight < 0.0:
+            raise ValueError(f"mtp_loss_weight must be >= 0, got {self.mtp_loss_weight}")
+        if self.router_z_loss_coef < 0.0:
+            raise ValueError(f"router_z_loss_coef must be >= 0, got {self.router_z_loss_coef}")
+
+        if self.use_moe:
+            if not 0 <= self.moe_start_layer <= self.n_layers:
+                raise ValueError(
+                    f"moe_start_layer ({self.moe_start_layer}) must be in [0, {self.n_layers}]"
+                )
+            if self.num_shared_experts < 0:
+                raise ValueError(
+                    f"num_shared_experts must be >= 0, got {self.num_shared_experts}"
+                )
+            if self.num_routed_experts < 1:
+                raise ValueError(
+                    f"num_routed_experts must be >= 1, got {self.num_routed_experts}"
+                )
+            if not 1 <= self.moe_top_k <= self.num_routed_experts:
+                raise ValueError(
+                    f"moe_top_k ({self.moe_top_k}) must be in [1, {self.num_routed_experts}]"
+                )
+            if self.moe_expert_ffn_mult <= 0.0:
+                raise ValueError(
+                    f"moe_expert_ffn_mult must be positive, got {self.moe_expert_ffn_mult}"
+                )
+            if self.routed_scaling_factor <= 0.0:
+                raise ValueError(
+                    f"routed_scaling_factor must be positive, got {self.routed_scaling_factor}"
+                )
+            if self.alf_lb_bias_lr < 0.0:
+                raise ValueError(
+                    f"alf_lb_bias_lr must be >= 0, got {self.alf_lb_bias_lr}"
+                )
+            if self.alf_lb_bias_clip <= 0.0:
+                raise ValueError(
+                    f"alf_lb_bias_clip must be positive, got {self.alf_lb_bias_clip}"
+                )
+
     @property
     def head_dim(self) -> int:
         return self.d_model // self.n_heads
+
+    @property
+    def expert_hidden_dim(self) -> int:
+        assert self.mlp_hidden_dim is not None
+        return max(1, int(round(self.mlp_hidden_dim * self.moe_expert_ffn_mult)))
+
+    def is_moe_layer(self, layer_idx: int) -> bool:
+        return bool(self.use_moe and layer_idx >= self.moe_start_layer)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

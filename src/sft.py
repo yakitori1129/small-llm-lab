@@ -28,6 +28,7 @@ from src.model import ModelConfig, SmallLM
 from src.train import (
     _make_grad_scaler,
     append_metrics_jsonl,
+    build_optimizer,
     configure_optimizer,
     evaluate,
     format_duration,
@@ -353,12 +354,9 @@ def sft_train(
         steps_per_epoch = max(1, math.ceil(len(train_loader) / grad_accum_steps))
         max_steps = epochs * steps_per_epoch
 
-    optimizer = configure_optimizer(
+    optimizer = build_optimizer(
         raw_model,
-        learning_rate=learning_rate,
-        weight_decay=weight_decay,
-        beta1=beta1,
-        beta2=beta2,
+        train_cfg=train_cfg,
         device_type=device.type,
     )
     scaler = _make_grad_scaler(device, amp_dtype)
@@ -394,8 +392,14 @@ def sft_train(
     save_cfg["data"] = dict(data_cfg, tokenizer_name=tokenizer_name)
 
     total_params = raw_model.num_parameters(non_embedding=False)
+    active_params = raw_model.num_active_parameters(non_embedding=False, include_mtp=False)
+    active_tag = (
+        f" | active={active_params:,} ({active_params / 1e6:.2f}M)"
+        if model_cfg.use_moe
+        else ""
+    )
     print(
-        f"[sft] device={device} | amp_dtype={amp_dtype} | params={total_params:,} | "
+        f"[sft] device={device} | amp_dtype={amp_dtype} | params={total_params:,}{active_tag} | "
         f"train_examples={len(train_examples):,} | val_examples={len(val_examples):,} | "
         f"skipped={skipped_examples:,} | max_steps={max_steps:,}",
         flush=True,
@@ -417,9 +421,10 @@ def sft_train(
     while step < max_steps:
         lr = get_lr(step, learning_rate, min_lr, warmup_steps, max_steps)
         for group in optimizer.param_groups:
-            group["lr"] = lr
+            group["lr"] = lr * float(group.get("lr_scale", 1.0))
 
         optimizer.zero_grad(set_to_none=True)
+        raw_model.reset_moe_stats()
         loss_accum = 0.0
         step_tokens = 0
 
@@ -457,6 +462,7 @@ def sft_train(
 
         scaler.step(optimizer)
         scaler.update()
+        raw_model.update_expert_biases()
 
         step += 1
         tokens_seen += step_tokens

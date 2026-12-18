@@ -5,13 +5,13 @@ import inspect
 import json
 import random
 import sys
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from tqdm import tqdm
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -24,6 +24,7 @@ from src.chat_format import (
     _resolve_token_id,
     format_user_message,
 )
+from src.hf_sync import upload_token_dataset_to_hf
 from src.prepare_data import (
     _build_encode_fn,
     _flush_buffer,
@@ -133,6 +134,15 @@ def _coerce_mix_source(
     )
 
 
+def _format_secs(seconds: float) -> str:
+    if seconds < 0 or seconds == float("inf"):
+        return "--:--:--"
+    total = int(seconds)
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
 def prepare_mixed_tokens(
     sources: Sequence[
         MixSource | tuple[str, float, Iterable[str] | Callable[[], Iterable[str]]]
@@ -146,6 +156,7 @@ def prepare_mixed_tokens(
     add_eos: bool = True,
     tokenizer_name: str | None = None,
     show_progress: bool = False,
+    log_interval_sec: float = 1.0,
 ) -> dict[str, Any]:
     """Stream and proportionally mix multiple text sources into train.bin, val.bin, and meta.json."""
     if not 0.0 <= val_ratio < 1.0:
@@ -203,105 +214,130 @@ def prepare_mixed_tokens(
     val_tokens = 0
     total_tokens = 0
 
-    pbar = tqdm(
-        total=max_tokens,
-        unit="tok",
-        desc="Preparing annealing mixture",
-        disable=not show_progress,
-    )
+    interval_sec = max(0.0, float(log_interval_sec))
+    start_time = time.monotonic()
+    last_log_time = start_time
+    last_logged_tokens = 0
 
-    try:
-        with train_bin_path.open("wb") as train_f, val_bin_path.open("wb") as val_f:
-            while max_tokens is None or total_tokens < max_tokens:
-                if target_tokens is not None:
-                    eligible = [
-                        i
-                        for i in range(n_src)
-                        if not exhausted[i] and tokens_collected[i] < target_tokens[i]
-                    ]
-                    in_fallback = False
-                    if not eligible:
-                        eligible = [i for i in range(n_src) if not exhausted[i]]
-                        in_fallback = True
-                else:
-                    eligible = [i for i in range(n_src) if not exhausted[i]]
-                    in_fallback = False
+    def _emit_progress(force: bool = False) -> None:
+        nonlocal last_log_time, last_logged_tokens
+        if not show_progress:
+            return
+        now = time.monotonic()
+        if not force:
+            if interval_sec <= 0.0 or (now - last_log_time) < interval_sec:
+                return
+        elif total_tokens == last_logged_tokens and total_tokens > 0:
+            return
+        elapsed = max(1e-6, now - start_time)
+        tok_s = total_tokens / elapsed
+        if max_tokens is not None and max_tokens > 0:
+            pct = 100.0 * total_tokens / float(max_tokens)
+            eta_s = max(0.0, (max_tokens - total_tokens) / max(1.0, tok_s))
+            print(
+                f"[prepare_anneal_data] {total_tokens:,}/{max_tokens:,} tok ({pct:5.1f}%) | "
+                f"{tok_s:,.0f} tok/s | elapsed {_format_secs(elapsed)} | eta {_format_secs(eta_s)}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[prepare_anneal_data] {total_tokens:,} tok | {tok_s:,.0f} tok/s | "
+                f"elapsed {_format_secs(elapsed)}",
+                flush=True,
+            )
+        last_log_time = now
+        last_logged_tokens = total_tokens
 
-                if not eligible:
-                    break
-
-                deficits = [
-                    norm_ratios[i] * (total_tokens + 1024) - tokens_collected[i]
-                    for i in eligible
+    with train_bin_path.open("wb") as train_f, val_bin_path.open("wb") as val_f:
+        while max_tokens is None or total_tokens < max_tokens:
+            if target_tokens is not None:
+                eligible = [
+                    i
+                    for i in range(n_src)
+                    if not exhausted[i] and tokens_collected[i] < target_tokens[i]
                 ]
-                if any(d > 0.0 for d in deficits):
-                    weights = [max(d, 1e-3) for d in deficits]
-                else:
-                    weights = [norm_ratios[i] for i in eligible]
+                in_fallback = False
+                if not eligible:
+                    eligible = [i for i in range(n_src) if not exhausted[i]]
+                    in_fallback = True
+            else:
+                eligible = [i for i in range(n_src) if not exhausted[i]]
+                in_fallback = False
 
-                src_idx = rng.choices(eligible, weights=weights, k=1)[0]
+            if not eligible:
+                break
 
-                text: str | None = None
-                while text is None:
-                    try:
-                        candidate = next(iterators[src_idx])
-                    except StopIteration:
-                        if active_sources[src_idx].repeat and pass_docs[src_idx] > 0:
-                            passes[src_idx] += 1
-                            pass_docs[src_idx] = 0
-                            iterators[src_idx] = iter(active_sources[src_idx].iter_factory())
-                            continue
-                        exhausted[src_idx] = True
-                        break
-                    if isinstance(candidate, str) and candidate.strip():
-                        text = candidate
-                        pass_docs[src_idx] += 1
+            deficits = [
+                norm_ratios[i] * (total_tokens + 1024) - tokens_collected[i]
+                for i in eligible
+            ]
+            if any(d > 0.0 for d in deficits):
+                weights = [max(d, 1e-3) for d in deficits]
+            else:
+                weights = [norm_ratios[i] for i in eligible]
 
-                if text is None:
-                    continue
+            src_idx = rng.choices(eligible, weights=weights, k=1)[0]
 
-                ids = [int(t) for t in encode(text)]
-                if add_eos and eos_token_id is not None:
-                    ids.append(int(eos_token_id))
-                if not ids:
-                    continue
-
-                if max_tokens is not None:
-                    global_remaining = max_tokens - total_tokens
-                    if global_remaining <= 0:
-                        break
-                    limit = global_remaining
-                    if (
-                        not in_fallback
-                        and target_tokens is not None
-                        and tokens_collected[src_idx] < target_tokens[src_idx]
-                    ):
-                        source_remaining = target_tokens[src_idx] - tokens_collected[src_idx]
-                        limit = min(global_remaining, source_remaining)
-                    if limit <= 0:
+            text: str | None = None
+            while text is None:
+                try:
+                    candidate = next(iterators[src_idx])
+                except StopIteration:
+                    if active_sources[src_idx].repeat and pass_docs[src_idx] > 0:
+                        passes[src_idx] += 1
+                        pass_docs[src_idx] = 0
+                        iterators[src_idx] = iter(active_sources[src_idx].iter_factory())
                         continue
-                    if len(ids) > limit:
-                        ids = ids[:limit]
+                    exhausted[src_idx] = True
+                    break
+                if isinstance(candidate, str) and candidate.strip():
+                    text = candidate
+                    pass_docs[src_idx] += 1
 
-                n_toks = len(ids)
-                total_tokens += n_toks
-                tokens_collected[src_idx] += n_toks
-                docs_collected[src_idx] += 1
-                pbar.update(n_toks)
+            if text is None:
+                continue
 
-                if val_ratio > 0.0 and rng.random() < val_ratio:
-                    val_buf.extend(ids)
-                    if len(val_buf) >= chunk_size:
-                        val_tokens += _flush_buffer(val_buf, val_f, np_dtype)
-                else:
-                    train_buf.extend(ids)
-                    if len(train_buf) >= chunk_size:
-                        train_tokens += _flush_buffer(train_buf, train_f, np_dtype)
+            ids = [int(t) for t in encode(text)]
+            if add_eos and eos_token_id is not None:
+                ids.append(int(eos_token_id))
+            if not ids:
+                continue
 
-            train_tokens += _flush_buffer(train_buf, train_f, np_dtype)
-            val_tokens += _flush_buffer(val_buf, val_f, np_dtype)
-    finally:
-        pbar.close()
+            if max_tokens is not None:
+                global_remaining = max_tokens - total_tokens
+                if global_remaining <= 0:
+                    break
+                limit = global_remaining
+                if (
+                    not in_fallback
+                    and target_tokens is not None
+                    and tokens_collected[src_idx] < target_tokens[src_idx]
+                ):
+                    source_remaining = target_tokens[src_idx] - tokens_collected[src_idx]
+                    limit = min(global_remaining, source_remaining)
+                if limit <= 0:
+                    continue
+                if len(ids) > limit:
+                    ids = ids[:limit]
+
+            n_toks = len(ids)
+            total_tokens += n_toks
+            tokens_collected[src_idx] += n_toks
+            docs_collected[src_idx] += 1
+            _emit_progress(force=False)
+
+            if val_ratio > 0.0 and rng.random() < val_ratio:
+                val_buf.extend(ids)
+                if len(val_buf) >= chunk_size:
+                    val_tokens += _flush_buffer(val_buf, val_f, np_dtype)
+            else:
+                train_buf.extend(ids)
+                if len(train_buf) >= chunk_size:
+                    train_tokens += _flush_buffer(train_buf, train_f, np_dtype)
+
+        train_tokens += _flush_buffer(train_buf, train_f, np_dtype)
+        val_tokens += _flush_buffer(val_buf, val_f, np_dtype)
+        _emit_progress(force=True)
 
     if val_ratio > 0.0 and val_tokens == 0 and train_tokens >= 2:
         carve = min(train_tokens - 1, max(1, int(train_tokens * val_ratio)))
@@ -453,9 +489,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Do not loop smaller datasets if they finish before reaching max_tokens.",
     )
     parser.add_argument(
+        "--log-interval-sec",
+        type=float,
+        default=1.0,
+        help="Minimum interval in seconds between progress log lines (default: 1.0).",
+    )
+    parser.add_argument(
+        "--push-hf-dataset",
+        type=str,
+        default=None,
+        help="Optional HF Dataset repo ID (e.g. user/ja-100m-moe-data) to upload generated files.",
+    )
+    parser.add_argument(
+        "--split-chunk-mb",
+        type=int,
+        default=1000,
+        help="Split train.bin into N MiB chunks when uploading to HF Dataset (default: 1000; <=0 disables).",
+    )
+    parser.add_argument(
+        "--public-hf-dataset",
+        action="store_true",
+        help="Create HF Dataset repo as public instead of private when --push-hf-dataset is used.",
+    )
+    parser.add_argument(
         "--no-progress",
         action="store_true",
-        help="Disable tqdm progress bar.",
+        help="Disable periodic progress logs.",
     )
     return parser.parse_args(argv)
 
@@ -539,7 +598,7 @@ def main(argv: list[str] | None = None) -> None:
 
     print(
         f"[prepare_anneal_data] tokenizer={args.tokenizer} | max_tokens={args.max_tokens:,} | "
-        f"dialogue_chat_tokens={use_chat_tokens}",
+        f"dialogue_chat_tokens={use_chat_tokens} | log_interval={args.log_interval_sec:.1f}s",
         flush=True,
     )
     meta = prepare_mixed_tokens(
@@ -552,8 +611,20 @@ def main(argv: list[str] | None = None) -> None:
         chunk_size=args.chunk_size,
         tokenizer_name=args.tokenizer,
         show_progress=not args.no_progress,
+        log_interval_sec=args.log_interval_sec,
     )
     print(json.dumps(meta, indent=2, ensure_ascii=False), flush=True)
+
+    if args.push_hf_dataset:
+        tok_dir = Path(args.tokenizer)
+        split_bytes = int(args.split_chunk_mb) * 1024 * 1024 if args.split_chunk_mb > 0 else 0
+        upload_token_dataset_to_hf(
+            data_dir=args.output_dir,
+            repo_id=args.push_hf_dataset,
+            private=not args.public_hf_dataset,
+            split_chunk_bytes=split_bytes,
+            tokenizer_dir=tok_dir if tok_dir.is_dir() else None,
+        )
 
 
 if __name__ == "__main__":
