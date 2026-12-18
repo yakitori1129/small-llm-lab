@@ -557,12 +557,14 @@ def evaluate_checkpoint(
 
     model_name = name or _infer_model_name(checkpoint_path)
     total_params = model.num_parameters(non_embedding=False)
+    active_params = model.num_active_parameters(non_embedding=False, include_mtp=False)
     non_emb_params = model.num_parameters(non_embedding=True)
 
     print(
         f"\n[eval_ja] Model={model_name} | ckpt={checkpoint_path} (step={ckpt.get('step', '?')}) | "
-        f"params={total_params:,} ({total_params / 1e6:.2f}M) | vocab={model.config.vocab_size} | "
-        f"device={device} ({amp_dtype})"
+        f"params={total_params:,} ({total_params / 1e6:.2f}M) | "
+        f"active={active_params:,} ({active_params / 1e6:.2f}M) | "
+        f"vocab={model.config.vocab_size} | device={device} ({amp_dtype})"
     )
 
     bpb_result: dict[str, Any] | None = None
@@ -620,7 +622,9 @@ def evaluate_checkpoint(
         "tokens_seen": int(ckpt["tokens_seen"]) if "tokens_seen" in ckpt else None,
         "tokenizer": str(resolved_tok_name) if resolved_tok_name else None,
         "num_parameters": total_params,
+        "active_parameters": active_params,
         "non_embedding_parameters": non_emb_params,
+        "use_moe": bool(model.config.use_moe),
         "vocab_size": model.config.vocab_size,
         "max_seq_len": model.config.max_seq_len,
         "device": str(device),

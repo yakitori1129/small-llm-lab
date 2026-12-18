@@ -15,40 +15,48 @@ PyTorch でゼロから小型 LLM（Dense Transformer）を事前学習するた
 ```text
 small-llm-lab/
 ├── configs/
-│   ├── local_3060_12gb.yaml          # ローカル検証用（約 20M パラメータ）
-│   ├── colab_a100_40gb.yaml          # Google Colab A100 本番用（約 100M パラメータ）
-│   ├── colab_ja_100m_pretrain.yaml   # 日本語 100M 事前学習用（ClimbMix-Ja）
-│   ├── colab_ja_100m_sft.yaml        # 日本語 100M SFT 用（databricks-dolly-15k-ja）
-│   └── kaggle_ja_100m_anneal_t4x2.yaml # Kaggle T4×2 DDP 仕上げ継続学習（Annealing）用
+│   ├── local_3060_12gb.yaml             # ローカル検証用（約 20M パラメータ）
+│   ├── colab_a100_40gb.yaml             # Google Colab A100 本番用（約 100M パラメータ）
+│   ├── colab_ja_100m_pretrain.yaml      # 日本語 100M 事前学習用（ClimbMix-Ja）
+│   ├── colab_ja_100m_sft.yaml           # 日本語 100M SFT 用（databricks-dolly-15k-ja）
+│   ├── kaggle_ja_100m_anneal_t4x2.yaml    # Kaggle T4×2 DDP 仕上げ継続学習（Annealing）用
+│   └── ja_300m_a100m_moe_upcycle.yaml     # 日本語 300M-A100M MoE+MTP+Muon 継続学習用
 ├── notebooks/
-│   ├── train_colab.ipynb             # 英語 TinyStories 用ランチャー
-│   ├── 01_prepare_ja_data_cpu.ipynb  # [CPU] 日本語 32k トークナイザー＆前処理（分割安全転送）
-│   ├── 02_train_ja_100m_gpu.ipynb    # [GPU] 全 Colab GPU 自動最適化 事前学習＆SFT
-│   └── 03_anneal_kaggle_t4x2.ipynb   # [Kaggle T4×2] DDP 仕上げ継続学習＋HF Hub 自動同期
+│   ├── train_colab.ipynb                # 英語 TinyStories 用ランチャー
+│   ├── 01_prepare_ja_data_cpu.ipynb     # [CPU] 日本語 32k トークナイザー＆前処理（分割安全転送）
+│   ├── 02_train_ja_100m_gpu.ipynb       # [GPU] 全 Colab GPU 自動最適化 事前学習＆SFT
+│   ├── 03_anneal_kaggle_t4x2.ipynb      # [Kaggle T4×2] DDP 仕上げ継続学習＋HF Hub 自動同期
+│   ├── 04_prepare_tokens_hf_cpu.ipynb   # [CPU] トークンデータ生成＆HF Dataset アップロード
+│   └── 05_train_moe_upcycle_universal.ipynb # [Colab/Kaggle共通] 300M-A100M MoE+MTP 継続学習
 ├── src/
-│   ├── chat.py                       # SFT 済みモデルの対話 CLI
-│   ├── chat_format.py              # チャット特殊トークン＆Loss Masking 共通定義
-│   ├── config.py                     # YAML 読み込み・CLI 上書き・候補 ckpt 探索
-│   ├── dataset.py                  # numpy.memmap 低 RAM データローダー（DDP 対応）
-│   ├── eval_ja.py                  # 日本語評価（BPB / PPL / JCommonsenseQA / モデル比較）
-│   ├── generate.py                   # チェックポイントからの推論 CLI
-│   ├── gpu_autotune.py               # GPU 自動検出・T4 ガード・DDP バッチ自動最適化
-│   ├── hf_sync.py                    # Hugging Face Hub Private Repo 自動バックアップ＆レジューム
-│   ├── prepare_anneal_data.py        # 仕上げ学習用データ混合前処理（ClimbMix-Ja/Wiki/対話）
-│   ├── prepare_data.py               # ストリーミングデータ前処理
-│   ├── sft.py                        # SFT（チャット化）学習スクリプト（metrics.jsonl 出力）
-│   ├── train.py                      # 共通事前学習スクリプト（DDP / --init-from / --max-wall-minutes）
-│   ├── train_tokenizer.py            # 日本語 32k BPE トークナイザー学習
+│   ├── chat.py                          # SFT 済みモデルの対話 CLI
+│   ├── chat_format.py                   # チャット特殊トークン＆Loss Masking 共通定義
+│   ├── config.py                        # YAML 読み込み・CLI 上書き・候補 ckpt 探索
+│   ├── dataset.py                       # numpy.memmap 低 RAM データローダー（DDP 対応）
+│   ├── eval_ja.py                       # 日本語評価（BPB / PPL / JCommonsenseQA / モデル比較）
+│   ├── generate.py                      # チェックポイントからの推論 CLI
+│   ├── gpu_autotune.py                  # GPU 自動検出・T4 ガード・DDP バッチ自動最適化
+│   ├── hf_sync.py                       # Hugging Face Hub (Model/Dataset 分割) 自動同期
+│   ├── optim.py                         # ハイブリッド Muon (NS-5) ＋ AdamW オプティマイザ
+│   ├── prepare_anneal_data.py           # 混合トークン生成（--log-interval-sec / --push-hf-dataset）
+│   ├── prepare_data.py                  # ストリーミングデータ前処理
+│   ├── sft.py                           # SFT（チャット化）学習スクリプト（metrics.jsonl 出力）
+│   ├── train.py                         # 共通事前学習スクリプト（DDP / Muon / --init-from）
+│   ├── train_tokenizer.py               # 日本語 32k BPE トークナイザー学習
+│   ├── upcycle.py                       # Dense 100M -> 300M-A100M MoE+MTP Drop-Upcycling 変換
 │   └── model/
-│       ├── config.py                 # ModelConfig
-│       ├── layers.py                 # RMSNorm, RoPE, CausalSelfAttention, MLP, TransformerBlock
-│       └── transformer.py            # SmallLM
+│       ├── config.py                    # ModelConfig（Dense / MoE / MTP 統合）
+│       ├── layers.py                    # RMSNorm, RoPE, CausalSelfAttention, MLP, TransformerBlock
+│       ├── moe.py                       # 細粒度 Shared Expert MoE + ALF-LB + Router Z-Loss
+│       ├── mtp.py                       # 学習専用 Multi-Token Prediction (t+2) ヘッド
+│       └── transformer.py               # SmallLM
 ├── tests/
-│   ├── test_smoke.py                 # 既存英語・共通スモークテスト
-│   ├── test_ja_sft.py                # 日本語トークナイザー・SFT・Chat テスト
+│   ├── test_smoke.py                    # 既存英語・共通スモークテスト
+│   ├── test_ja_sft.py                   # 日本語トークナイザー・SFT・Chat テスト
 │   ├── test_gpu_autotune_and_safe_ckpt.py # GPU 自動最適化・5分保存・2世代復旧テスト
-│   ├── test_eval_ja.py               # BPB / JCommonsenseQA / 比較テーブルテスト
-│   └── test_kaggle_ddp_anneal.py     # Kaggle DDP・Annealing・HF 同期・リアルタイムログテスト
+│   ├── test_eval_ja.py                  # BPB / JCommonsenseQA / 比較テーブルテスト
+│   ├── test_kaggle_ddp_anneal.py        # Kaggle DDP・Annealing・HF 同期・リアルタイムログテスト
+│   └── test_moe_mtp_muon_upcycle.py     # MoE / MTP / Drop-Upcycling / Muon / HF Dataset 分離テスト
 ├── requirements.txt
 └── README.md
 ```
@@ -250,7 +258,71 @@ torchrun --standalone --nproc_per_node=2 src/train.py \
 
 ---
 
-## 6. テストの実行
+## 6. 日本語 300M-A100M MoE+MTP 継続学習（Drop-Upcycling ＋ Muon ＋ HF Dataset 分離）
+
+学習済み 100M Dense モデル（例: `yakitori1129/ja-100m-anneal-v2`）を、**約 289M 総パラメータ / 活性約 126M（非 Embedding 約 101.5M）** の最新鋭 MoE+MTP モデルへ拡張して継続学習するための機能群です（[configs/ja_300m_a100m_moe_upcycle.yaml](configs/ja_300m_a100m_moe_upcycle.yaml)）。既存の Dense 設定・`eval_ja.py`・`sft.py`・`generate.py`・`chat.py` は後方互換のまま利用できます。
+
+- **細粒度 Shared Expert MoE ＋ ALF-LB (`src/model/moe.py`)**: Layer 0 は安定性のため Dense のまま残し、Layer 1 以降を 0.5 倍中間次元の Shared Expert (`num_shared_experts=1`) ＋ Routed Experts (`num_routed_experts=8`, `top_k=2`) 化。補助ロスなしの動的バイアス平衡化（ALF-LB）・弱い Router Z-Loss（任意）・DDP で 0 トークンの Expert でもクラッシュしないゼロ勾配保護を備えています。
+- **MTP（Multi-Token Prediction, `src/model/mtp.py`）**: 学習時のみ 2 トークン先（`t+2`）を同時予測する軽量ブロック 1 層（`mtp_loss_weight=0.3`、Embedding / LM Head は本体と重み共有）を有効化し、推論・評価時（`eval_ja.py` / `generate.py` / `chat.py`）は自動的にスキップします。
+- **Dense 100M → 300M-A100M Drop-Upcycling (`src/upcycle.py`)**: Dense 重みを Shared / Routed Experts へ分割複製しつつ Routed Expert の一定割合（デフォルト `--drop-ratio 0.3`）を統計量合わせでランダム再初期化して多様性を確保し、出力分散を保つ `routed_scaling_factor` を自動計算します。
+- **ハイブリッド Muon ＋ AdamW Optimizer (`src/optim.py`)**: Attention 投影・Dense FFN・各 Expert FFN の 2D 行列重みは 5 ステップ Newton-Schulz 直交化付き Muon で更新し、Embedding・LM Head・Router・RMSNorm は AdamW で更新します（`optimizer: muon_adamw` / `adamw` 切替可、チェックポイント再開と GradScaler に完全対応）。
+
+### Step A: CPU でトークン化データを生成して HF Dataset へ分離保存
+
+[notebooks/04_prepare_tokens_hf_cpu.ipynb](notebooks/04_prepare_tokens_hf_cpu.ipynb)（Colab CPU / Kaggle CPU 両対応）または CLI を実行し、`KantaHayashiAI/ClimbMix-Ja` (50%) / `wikimedia/wikipedia` (25%) / `alfredplpl/japanese-magpie-sft-100k` (25%) を事前トークン化して Private な Hugging Face Dataset（1GB 超の `train.bin` は自動で `train.bin.part.*` に分割）へ保存します。
+
+```bash
+export HF_TOKEN="hf_..."
+
+python src/prepare_anneal_data.py \
+  --tokenizer artifacts/tokenizer_ja_32k \
+  --output-dir data/ja_100m_moe \
+  --max-tokens 1000000000 \
+  --general-ratio 0.50 \
+  --wiki-ratio 0.25 \
+  --dialogue-ratio 0.25 \
+  --log-interval-sec 1.0 \
+  --push-hf-dataset yakit/ja-100m-moe-data
+```
+
+### Step B: Dense → MoE+MTP Drop-Upcycling 変換（ローカル・Colab 共通）
+
+```bash
+python src/upcycle.py \
+  --input checkpoints/ja_100m_anneal_v2/latest.pt \
+  --output checkpoints/ja_300m_a100m_moe_init/init_upcycled.pt \
+  --drop-ratio 0.3
+```
+
+### Step C: Colab / Kaggle 両対応 MoE 継続学習 ＆ 評価・SFT・対話
+
+[notebooks/05_train_moe_upcycle_universal.ipynb](notebooks/05_train_moe_upcycle_universal.ipynb) を開くと環境（Colab A100/L4/H100 単一 GPU または Kaggle T4×2 DDP）を自動判別し、HF Secrets の `HF_TOKEN` を使って HF Dataset から事前作成済みトークンデータを高速ダウンロードしたうえで、HF Model リポジトリへの自動レジューム＋ 20 分ごとの定期バックアップ付きで学習を実行します。
+
+```bash
+# 例 1: Colab 単一 GPU (A100 / L4 / H100 等)
+python src/train.py \
+  --config configs/ja_300m_a100m_moe_upcycle.yaml \
+  --init-from checkpoints/ja_300m_a100m_moe_init/init_upcycled.pt \
+  --auto-gpu \
+  --hf-repo-id yakit/ja-300m-a100m-moe
+
+# 例 2: Kaggle T4 × 2 DDP（630 分で安全自主終了）
+torchrun --standalone --nproc_per_node=2 src/train.py \
+  --config configs/ja_300m_a100m_moe_upcycle.yaml \
+  --init-from checkpoints/ja_300m_a100m_moe_init/init_upcycled.pt \
+  --auto-gpu \
+  --no-abort-on-t4 \
+  --max-wall-minutes 630 \
+  --hf-repo-id yakit/ja-300m-a100m-moe
+
+# MoE+MTP チェックポイントも既存の eval_ja / sft / generate / chat でそのまま使用可能
+python src/eval_ja.py --checkpoint checkpoints/ja_300m_a100m_moe/latest.pt --name ja_300m_moe
+python src/generate.py --checkpoint checkpoints/ja_300m_a100m_moe/latest.pt --prompt "人工知能とは、"
+```
+
+---
+
+## 7. テストの実行
 
 CPU のみ・ネットワーク不要で数秒以内に完了するスモークテストが含まれています。
 

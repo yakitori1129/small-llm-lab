@@ -8,11 +8,15 @@ from src.model.layers import (
     apply_rotary_emb,
     repeat_kv,
 )
+from src.model.moe import MoEMLP
+from src.model.mtp import MTPHead
 from src.model.transformer import SmallLM
 
 __all__ = [
     "CausalSelfAttention",
     "MLP",
+    "MoEMLP",
+    "MTPHead",
     "ModelConfig",
     "RMSNorm",
     "RotaryEmbedding",

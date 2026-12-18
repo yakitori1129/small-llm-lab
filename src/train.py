@@ -49,6 +49,7 @@ from src.hf_sync import (
     upload_checkpoint_to_hf,
 )
 from src.model import ModelConfig, SmallLM
+from src.optim import configure_muon_adamw
 
 _STEP_CKPT_RE = re.compile(r"^step_(\d+)\.pt$")
 
@@ -269,6 +270,50 @@ def configure_optimizer(
     )
 
 
+def build_optimizer(
+    model: SmallLM,
+    train_cfg: dict[str, Any],
+    device_type: str,
+    use_fused_adamw: bool | None = None,
+) -> torch.optim.Optimizer:
+    """Create AdamW or hybrid MuonAdamW optimizer from train config."""
+    learning_rate = float(train_cfg.get("learning_rate", 3e-4))
+    weight_decay = float(train_cfg.get("weight_decay", 0.1))
+    beta1 = float(train_cfg.get("beta1", 0.9))
+    beta2 = float(train_cfg.get("beta2", 0.95))
+    opt_name = str(train_cfg.get("optimizer", "adamw")).strip().lower()
+
+    if opt_name == "adamw":
+        return configure_optimizer(
+            model,
+            learning_rate=learning_rate,
+            weight_decay=weight_decay,
+            beta1=beta1,
+            beta2=beta2,
+            device_type=device_type,
+            use_fused=use_fused_adamw,
+        )
+    if opt_name in ("muon_adamw", "muon"):
+        raw_muon_lr = train_cfg.get("muon_lr")
+        raw_muon_wd = train_cfg.get("muon_weight_decay")
+        return configure_muon_adamw(
+            model,
+            learning_rate=learning_rate,
+            muon_lr=float(raw_muon_lr) if raw_muon_lr is not None else None,
+            weight_decay=weight_decay,
+            muon_weight_decay=float(raw_muon_wd) if raw_muon_wd is not None else None,
+            beta1=beta1,
+            beta2=beta2,
+            eps=float(train_cfg.get("adamw_eps", 1e-8)),
+            muon_momentum=float(train_cfg.get("muon_momentum", 0.95)),
+            muon_nesterov=bool(train_cfg.get("muon_nesterov", True)),
+            muon_ns_steps=int(train_cfg.get("muon_ns_steps", 5)),
+        )
+    raise ValueError(
+        f"Unsupported train.optimizer '{opt_name}'. Choose 'adamw' or 'muon_adamw'."
+    )
+
+
 def strip_orig_mod_prefix(state_dict: dict[str, Any]) -> dict[str, Any]:
     """Strip `_orig_mod.` and `module.` wrapper prefixes if present in state_dict."""
     cleaned: dict[str, Any] = {}
@@ -437,23 +482,26 @@ def _restore_from_checkpoint_dict(
 ) -> dict[str, Any]:
     if not isinstance(ckpt, dict):
         raise ValueError(f"Checkpoint payload must be a dict, got {type(ckpt).__name__}")
-    for req_key in ("step", "model_state_dict", "optimizer_state_dict"):
+    for req_key in ("step", "model_state_dict"):
         if req_key not in ckpt:
             raise KeyError(f"Checkpoint missing required key '{req_key}'")
+    if "optimizer_state_dict" not in ckpt:
+        raise KeyError("Checkpoint missing required key 'optimizer_state_dict'")
 
     target_fused_flags = [
         ("fused" in group, group.get("fused")) for group in optimizer.param_groups
     ]
     state_dict = strip_orig_mod_prefix(ckpt["model_state_dict"])
     raw_model.load_state_dict(state_dict)
-    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-    for group, (had_fused, target_fused) in zip(
-        optimizer.param_groups, target_fused_flags
-    ):
-        if had_fused:
-            group["fused"] = target_fused
-        else:
-            group.pop("fused", None)
+    if ckpt["optimizer_state_dict"] is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        for group, (had_fused, target_fused) in zip(
+            optimizer.param_groups, target_fused_flags
+        ):
+            if had_fused:
+                group["fused"] = target_fused
+            else:
+                group.pop("fused", None)
 
     scaler_state = ckpt.get("scaler_state_dict")
     if scaler.is_enabled() and scaler_state is not None:
@@ -825,14 +873,11 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
                     drop_last=False,
                 )
 
-        optimizer = configure_optimizer(
+        optimizer = build_optimizer(
             raw_model,
-            learning_rate=learning_rate,
-            weight_decay=weight_decay,
-            beta1=beta1,
-            beta2=beta2,
+            train_cfg=train_cfg,
             device_type=device.type,
-            use_fused=use_fused_adamw,
+            use_fused_adamw=use_fused_adamw,
         )
         scaler = _make_grad_scaler(device, amp_dtype)
 
@@ -894,21 +939,28 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
             model = torch.compile(model)
 
         total_params = raw_model.num_parameters(non_embedding=False)
+        active_params = raw_model.num_active_parameters(non_embedding=False, include_mtp=False)
         non_emb_params = raw_model.num_parameters(non_embedding=True)
         est_steps_per_epoch = max(1, len(train_loader) // grad_accum_steps)
         planned_total_tokens = max_steps * tokens_per_step
 
         if is_master:
+            opt_name = str(train_cfg.get("optimizer", "adamw")).strip().lower()
             ddp_tag = f" | ddp_world_size={world_size}" if is_ddp else ""
             wall_tag = f" | max_wall={max_wall_minutes:.0f}m" if max_wall_minutes > 0 else ""
             print(
-                f"[train] device={device} | amp_dtype={amp_dtype} | compile={use_compile} | "
+                f"[train] device={device} | amp_dtype={amp_dtype} | opt={opt_name} | compile={use_compile} | "
                 f"grad_ckpt={grad_checkpointing} | micro_batch={micro_batch_size} | "
                 f"grad_accum={grad_accum_steps}{ddp_tag}{wall_tag}",
                 flush=True,
             )
+            moe_tag = (
+                f" | active={active_params:,} ({active_params / 1e6:.2f}M)"
+                if model_cfg.use_moe or model_cfg.num_mtp_heads > 0
+                else ""
+            )
             print(
-                f"[train] params={total_params:,} ({total_params / 1e6:.2f}M) | "
+                f"[train] params={total_params:,} ({total_params / 1e6:.2f}M){moe_tag} | "
                 f"non_emb={non_emb_params:,} ({non_emb_params / 1e6:.2f}M) | "
                 f"vocab={model_cfg.vocab_size}",
                 flush=True,
@@ -985,10 +1037,14 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
             while step < max_steps:
                 lr = get_lr(step, learning_rate, min_lr, warmup_steps, max_steps)
                 for group in optimizer.param_groups:
-                    group["lr"] = lr
+                    group["lr"] = lr * float(group.get("lr_scale", 1.0))
 
                 optimizer.zero_grad(set_to_none=True)
+                raw_model.reset_moe_stats()
                 loss_accum = 0.0
+                main_loss_accum = 0.0
+                mtp_loss_accum = 0.0
+                z_loss_accum = 0.0
 
                 for micro_step in range(grad_accum_steps):
                     try:
@@ -1019,13 +1075,25 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
                                 raise RuntimeError("Model returned None loss when targets were provided.")
                             scaled_loss = loss / grad_accum_steps
 
-                        loss_accum += float(loss.detach().item()) / grad_accum_steps
+                        comps = getattr(raw_model, "_last_loss_components", {})
+                        loss_val = float(loss.detach().item())
+                        loss_accum += loss_val / grad_accum_steps
+                        main_loss_accum += float(comps.get("main_loss", loss_val)) / grad_accum_steps
+                        mtp_loss_accum += float(comps.get("mtp_loss", 0.0)) / grad_accum_steps
+                        z_loss_accum += float(comps.get("router_z_loss", 0.0)) / grad_accum_steps
                         scaler.scale(scaled_loss).backward()
 
                 if is_ddp and dist.is_initialized():
-                    loss_tensor = torch.tensor(loss_accum, dtype=torch.float64, device=device)
+                    loss_tensor = torch.tensor(
+                        [loss_accum, main_loss_accum, mtp_loss_accum, z_loss_accum],
+                        dtype=torch.float64,
+                        device=device,
+                    )
                     dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
-                    loss_accum = float(loss_tensor.item() / world_size)
+                    loss_accum = float(loss_tensor[0].item() / world_size)
+                    main_loss_accum = float(loss_tensor[1].item() / world_size)
+                    mtp_loss_accum = float(loss_tensor[2].item() / world_size)
+                    z_loss_accum = float(loss_tensor[3].item() / world_size)
 
                 scaler.unscale_(optimizer)
                 if grad_clip > 0.0:
@@ -1037,6 +1105,7 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
 
                 scaler.step(optimizer)
                 scaler.update()
+                moe_stats = raw_model.update_expert_biases()
 
                 step += 1
                 tokens_seen += tokens_per_step
@@ -1057,29 +1126,38 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
                     tok_per_sec = window_tokens / elapsed
                     ms_per_step = (elapsed / window_steps) * 1000.0
                     if is_master:
+                        extra_log = ""
+                        if model_cfg.num_mtp_heads > 0:
+                            extra_log += f" | main {main_loss_accum:.4f} | mtp {mtp_loss_accum:.4f}"
+                        if moe_stats:
+                            extra_log += f" | imb {moe_stats['moe_load_imbalance']:.2f}"
                         print(
-                            f"step {step:>6d}/{max_steps} | loss {last_loss:.4f} | "
+                            f"step {step:>6d}/{max_steps} | loss {last_loss:.4f}{extra_log} | "
                             f"lr {lr:.2e} | grad_norm {grad_norm:.3f} | "
                             f"{tok_per_sec:,.0f} tok/s | {ms_per_step:.1f} ms/step | "
                             f"elapsed {format_duration(elapsed_total)} | eta {format_duration(eta_sec)}",
                             flush=True,
                         )
-                        append_metrics_jsonl(
-                            checkpoint_dir,
-                            {
-                                "event": "train",
-                                "step": step,
-                                "max_steps": max_steps,
-                                "tokens_seen": tokens_seen,
-                                "loss": last_loss,
-                                "lr": lr,
-                                "grad_norm": grad_norm,
-                                "tok_per_sec": tok_per_sec,
-                                "ms_per_step": ms_per_step,
-                                "elapsed_sec": elapsed_total,
-                                "eta_sec": eta_sec,
-                            },
-                        )
+                        metric_record: dict[str, Any] = {
+                            "event": "train",
+                            "step": step,
+                            "max_steps": max_steps,
+                            "tokens_seen": tokens_seen,
+                            "loss": last_loss,
+                            "lr": lr,
+                            "grad_norm": grad_norm,
+                            "tok_per_sec": tok_per_sec,
+                            "ms_per_step": ms_per_step,
+                            "elapsed_sec": elapsed_total,
+                            "eta_sec": eta_sec,
+                        }
+                        if model_cfg.num_mtp_heads > 0 or model_cfg.use_moe:
+                            metric_record["main_loss"] = main_loss_accum
+                            metric_record["mtp_loss"] = mtp_loss_accum
+                            metric_record["router_z_loss"] = z_loss_accum
+                        if moe_stats:
+                            metric_record.update(moe_stats)
+                        append_metrics_jsonl(checkpoint_dir, metric_record)
                     window_start = now_perf
                     window_tokens = 0
                     window_steps = 0
@@ -1309,6 +1387,7 @@ def train(config: dict[str, Any], tokenizer: Any | None = None) -> dict[str, Any
             "best_val_loss": best_val_loss,
             "checkpoint_path": str(saved_ckpt_path) if saved_ckpt_path else None,
             "num_parameters": total_params,
+            "active_parameters": active_params,
             "exit_reason": exit_reason,
             "world_size": world_size,
         }
@@ -1334,6 +1413,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--device", type=str, default=None, help="Shortcut for train.device.")
     parser.add_argument("--dtype", type=str, default=None, help="Shortcut for train.dtype.")
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        choices=("adamw", "muon_adamw"),
+        default=None,
+        help="Shortcut for train.optimizer (adamw or muon_adamw).",
+    )
+    parser.add_argument(
+        "--muon-lr",
+        type=float,
+        default=None,
+        help="Shortcut for train.muon_lr when optimizer is muon_adamw.",
+    )
     parser.add_argument("--max-steps", type=int, default=None, help="Shortcut for train.max_steps.")
     parser.add_argument("--data-dir", type=str, default=None, help="Shortcut for data.data_dir.")
     parser.add_argument(
@@ -1460,6 +1552,10 @@ def main(argv: list[str] | None = None) -> None:
         config = apply_overrides(config, overrides)
 
     train_section = config.setdefault("train", {})
+    if args.optimizer is not None:
+        train_section["optimizer"] = args.optimizer
+    if args.muon_lr is not None:
+        train_section["muon_lr"] = args.muon_lr
     if args.auto_gpu is not None:
         train_section["auto_gpu"] = args.auto_gpu
     if args.abort_on_t4 is not None:
