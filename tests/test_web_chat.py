@@ -563,8 +563,337 @@ def test_stream_buffers_split_multibyte_utf8() -> None:
             device=torch.device("cpu"),
         )
     )
-    token_events = [c["text"] for c in chunks if c["type"] == "token"]
+    token_events = [c["text"] for c in chunks if c["type"] == "token" and c["text"]]
     assert token_events == ["あ", "い"]
+    assert all("\ufffd" not in t for t in token_events)
     assert chunks[-1]["type"] == "done"
     assert chunks[-1]["content"] == "あい"
     assert chunks[-1]["tokens"] == 6
+    assert len(chunks[-1]["token_probs"]) == 6
+
+
+def test_token_prob_events_top5_byte_labels_and_history_persistence(tmp_path: Path) -> None:
+    from src.web_chat import format_token_label
+
+    env = _make_test_env(tmp_path)
+    client: TestClient = env["client"]
+    tok = env["tok"]
+
+    # Verify byte-safe formatting for a split UTF-8 piece in ByteLevel BPE.
+    byte_piece_found = False
+    for tid in range(len(tok)):
+        decoded = tok.decode([tid], skip_special_tokens=False)
+        if "\ufffd" in decoded:
+            label = format_token_label(tok, tid)
+            assert label.startswith("<byte: 0x") and label.endswith(">")
+            assert "\ufffd" not in label
+            byte_piece_found = True
+            break
+    assert byte_piece_found
+
+    models = client.get("/api/models").json()["models"]
+    dense_entry = next(m for m in models if m["name"] == "ja_dense/latest.pt")
+    client.post("/api/models/select", json={"model_id": dense_entry["id"]})
+
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        json={
+            "message": "日本の四季",
+            "one_shot": True,
+            "temperature": 0.9,
+            "max_new_tokens": 6,
+            "seed": 7,
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        events = _parse_sse_events("".join(resp.iter_text()))
+
+    tok_infos = [d["token_info"] for n, d in events if n == "token" and "token_info" in d]
+    done_data = events[-1][1]
+    assert len(tok_infos) == done_data["tokens"]
+    assert len(tok_infos) > 0
+    for ti in tok_infos:
+        assert "token_id" in ti and "token_str" in ti and "prob" in ti
+        assert 0.0 <= ti["prob"] <= 1.0
+        assert 1 <= len(ti["top5"]) <= 5
+        assert sum(c["prob"] for c in ti["top5"]) <= 1.0001
+        assert "\ufffd" not in ti["token_str"]
+
+    # Confirm token_probs are persisted in conversations.json.
+    reloaded = ConversationStore(env["history_file"])
+    conv = reloaded.get_conversation(done_data["conversation_id"])
+    assert conv is not None
+    asst_msg = conv["messages"][-1]
+    assert asst_msg["role"] == "assistant"
+    assert len(asst_msg["token_probs"]) == done_data["tokens"]
+    assert asst_msg["seed"] == 7
+
+
+def test_what_if_branch_regeneration(tmp_path: Path) -> None:
+    env = _make_test_env(tmp_path)
+    client: TestClient = env["client"]
+    models = client.get("/api/models").json()["models"]
+    dense_entry = next(m for m in models if m["name"] == "ja_dense/latest.pt")
+    client.post("/api/models/select", json={"model_id": dense_entry["id"]})
+
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        json={
+            "message": "人工知能とは何ですか？",
+            "one_shot": True,
+            "temperature": 0.0,
+            "max_new_tokens": 6,
+            "repetition_penalty": 1.0,
+        },
+    ) as r1:
+        ev1 = _parse_sse_events("".join(r1.iter_text()))
+
+    done1 = ev1[-1][1]
+    conv_id = done1["conversation_id"]
+    msg_id = done1["message_id"]
+    orig_probs = done1["token_probs"]
+    assert len(orig_probs) >= 3
+
+    branch_idx = 1
+    orig_tid = orig_probs[branch_idx]["token_id"]
+    alt_candidates = [c for c in orig_probs[branch_idx]["top5"] if c["token_id"] != orig_tid]
+    assert len(alt_candidates) >= 1
+    alt_tid = alt_candidates[0]["token_id"]
+
+    with client.stream(
+        "POST",
+        "/api/chat/branch",
+        json={
+            "conversation_id": conv_id,
+            "message_id": msg_id,
+            "token_index": branch_idx,
+            "new_token_id": alt_tid,
+            "temperature": 0.0,
+            "max_new_tokens": 6,
+            "repetition_penalty": 1.0,
+        },
+    ) as r2:
+        assert r2.status_code == 200
+        ev2 = _parse_sse_events("".join(r2.iter_text()))
+
+    assert ev2[0][0] == "start"
+    assert ev2[-1][0] == "done"
+    done2 = ev2[-1][1]
+    new_probs = done2["token_probs"]
+    assert new_probs[0]["token_id"] == orig_probs[0]["token_id"]
+    assert new_probs[branch_idx]["token_id"] == alt_tid
+    assert new_probs[branch_idx].get("branched") is True
+
+    conv = client.get(f"/api/conversations/{conv_id}").json()
+    assert len(conv["messages"]) == 2
+    assert conv["messages"][1]["token_probs"][branch_idx]["token_id"] == alt_tid
+
+
+def test_moe_brain_scan_stats_present_for_moe_and_omitted_for_dense(tmp_path: Path) -> None:
+    from src.chat_format import build_chat_prompt_ids
+    from src.web_chat import stream_reply_tokens
+
+    env = _make_test_env(tmp_path)
+    client: TestClient = env["client"]
+    models = client.get("/api/models").json()["models"]
+    dense_entry = next(m for m in models if m["name"] == "ja_dense/latest.pt")
+    moe_entry = next(m for m in models if m["name"] == "ja_moe/latest.pt")
+
+    # 1. Dense model omits moe_stats and per-token moe_experts.
+    client.post("/api/models/select", json={"model_id": dense_entry["id"]})
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        json={"message": "テスト", "one_shot": True, "max_new_tokens": 5, "temperature": 0.0},
+    ) as r_dense:
+        ev_dense = _parse_sse_events("".join(r_dense.iter_text()))
+    assert ev_dense[-1][1]["moe_stats"] is None
+    assert all("moe_experts" not in tp for tp in ev_dense[-1][1]["token_probs"])
+
+    # 2. MoE model returns moe_stats and per-token moe_experts without altering greedy output.
+    client.post("/api/models/select", json={"model_id": moe_entry["id"]})
+    moe_model, moe_tok, _ = env["manager"].get_snapshot()
+    prompt_ids = build_chat_prompt_ids(moe_tok, history=[], user_message="テスト")
+    ref_out = moe_model.generate(
+        torch.tensor([prompt_ids], dtype=torch.long),
+        max_new_tokens=5,
+        temperature=0.0,
+        repetition_penalty=1.0,
+        eos_token_id=moe_tok.eos_token_id,
+    )[0, len(prompt_ids) :].tolist()
+
+    chunks = list(
+        stream_reply_tokens(
+            moe_model,
+            moe_tok,
+            "テスト",
+            history=[],
+            max_new_tokens=5,
+            temperature=0.0,
+            repetition_penalty=1.0,
+            device=torch.device("cpu"),
+        )
+    )
+    done_moe = chunks[-1]
+    moe_stats = done_moe["moe_stats"]
+    assert moe_stats is not None
+    assert moe_stats["num_experts"] == 4
+    assert moe_stats["top_k"] == 2
+    assert moe_stats["total_tokens"] == done_moe["tokens"]
+    assert len(moe_stats["layers"]) == 1  # moe_start_layer=1 in 2-layer model
+    for layer_info in moe_stats["layers"]:
+        assert sum(layer_info["counts"]) == moe_stats["total_tokens"] * moe_stats["top_k"]
+        assert len(layer_info["avg_weights"]) == 4
+
+    gen_ids = [tp["token_id"] for tp in done_moe["token_probs"]]
+    for g_id, r_id in zip(gen_ids, ref_out):
+        assert g_id == r_id
+    if done_moe["tokens"] > 0:
+        assert "moe_experts" in done_moe["token_probs"][0]
+        assert len(done_moe["token_probs"][0]["moe_experts"]["top_experts"]) >= 1
+
+
+def test_completion_base_mode_no_chat_special_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _make_test_env(tmp_path)
+    client: TestClient = env["client"]
+    models = client.get("/api/models").json()["models"]
+    moe_entry = next(m for m in models if m["name"] == "ja_moe/latest.pt")
+    client.post("/api/models/select", json={"model_id": moe_entry["id"]})
+
+    chat_builder_called = False
+
+    def _forbid_chat_builder(*args: Any, **kwargs: Any):
+        nonlocal chat_builder_called
+        chat_builder_called = True
+        return real_build_chat_prompt_ids(*args, **kwargs)
+
+    monkeypatch.setattr("src.web_chat.build_chat_prompt_ids", _forbid_chat_builder)
+
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        json={
+            "message": "日本の四季には",
+            "mode": "completion",
+            "max_new_tokens": 6,
+            "temperature": 0.0,
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        events = _parse_sse_events("".join(resp.iter_text()))
+
+    assert chat_builder_called is False
+    assert events[0][1]["mode"] == "completion"
+    assert events[-1][1]["mode"] == "completion"
+    assert events[-1][1]["moe_stats"] is not None
+
+
+def test_arena_comparison_concurrent_and_oom_sequential_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = _make_test_env(tmp_path)
+    client: TestClient = env["client"]
+    models = client.get("/api/models").json()["models"]
+    dense_entry = next(m for m in models if m["name"] == "ja_dense/latest.pt")
+    moe_entry = next(m for m in models if m["name"] == "ja_moe/latest.pt")
+
+    # 1. Normal concurrent execution comparing Dense (left) vs MoE (right).
+    with client.stream(
+        "POST",
+        "/api/arena/stream",
+        json={
+            "left_model_id": dense_entry["id"],
+            "right_model_id": moe_entry["id"],
+            "message": "日本の首都はどこですか？",
+            "mode": "chat",
+            "one_shot": True,
+            "max_new_tokens": 5,
+            "temperature": 0.5,
+            "seed": 42,
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        events = _parse_sse_events("".join(resp.iter_text()))
+
+    assert events[0][0] == "arena_start"
+    assert events[0][1]["execution_mode"] == "concurrent"
+    side_dones = {d["side"]: d for n, d in events if n == "side_done"}
+    assert set(side_dones.keys()) == {"left", "right"}
+    assert side_dones["left"]["moe_stats"] is None
+    assert side_dones["right"]["moe_stats"] is not None
+    assert events[-1][0] == "arena_done"
+
+    # 2. Simulated CUDA OOM triggers automatic sequential fallback and still succeeds.
+    env["manager"].unload_model()
+    orig_load_bundle = env["manager"]._load_bundle
+    load_count = 0
+
+    def _oom_on_second_concurrent_load(*args: Any, **kwargs: Any):
+        nonlocal load_count
+        load_count += 1
+        if load_count == 2:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+        return orig_load_bundle(*args, **kwargs)
+
+    monkeypatch.setattr(env["manager"], "_load_bundle", _oom_on_second_concurrent_load)
+
+    with client.stream(
+        "POST",
+        "/api/arena/stream",
+        json={
+            "left_model_id": dense_entry["id"],
+            "right_model_id": moe_entry["id"],
+            "message": "昔々あるところに、",
+            "mode": "completion",
+            "max_new_tokens": 4,
+            "temperature": 0.0,
+        },
+    ) as resp2:
+        assert resp2.status_code == 200
+        events2 = _parse_sse_events("".join(resp2.iter_text()))
+
+    assert events2[0][1]["execution_mode"] == "sequential"
+    side_dones2 = {d["side"]: d for n, d in events2 if n == "side_done"}
+    assert set(side_dones2.keys()) == {"left", "right"}
+    assert events2[-1][0] == "arena_done"
+    assert events2[-1][1]["execution_mode"] == "sequential"
+
+
+def test_seed_pinning_reproducibility(tmp_path: Path) -> None:
+    env = _make_test_env(tmp_path)
+    client: TestClient = env["client"]
+    models = client.get("/api/models").json()["models"]
+    dense_entry = next(m for m in models if m["name"] == "ja_dense/latest.pt")
+    client.post("/api/models/select", json={"model_id": dense_entry["id"]})
+
+    def _run_with_seed(seed_val: int) -> list[int]:
+        with client.stream(
+            "POST",
+            "/api/chat/stream",
+            json={
+                "message": "人工知能とは、",
+                "mode": "completion",
+                "temperature": 1.0,
+                "top_k": 50,
+                "top_p": 0.95,
+                "max_new_tokens": 10,
+                "seed": seed_val,
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            evs = _parse_sse_events("".join(resp.iter_text()))
+        return [tp["token_id"] for tp in evs[-1][1]["token_probs"]]
+
+    run_a = _run_with_seed(1234)
+    run_b = _run_with_seed(1234)
+    run_c = _run_with_seed(9876)
+    assert run_a == run_b
+    assert len(run_a) > 0
+    assert run_a != run_c
+

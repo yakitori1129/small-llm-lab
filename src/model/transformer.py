@@ -457,6 +457,7 @@ def sample_next_token(
     top_k: int | None = 50,
     top_p: float | None = 0.95,
     repetition_penalty: float = 1.0,
+    generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Apply repetition penalty, temperature, top-k, and top-p sampling to next-token logits."""
     logits = next_logits.float()
@@ -484,5 +485,61 @@ def sample_next_token(
         logits = logits.masked_fill(remove_mask, float("-inf"))
 
     probs = F.softmax(logits, dim=-1)
-    return torch.multinomial(probs, num_samples=1)
+    return torch.multinomial(probs, num_samples=1, generator=generator)
+
+
+def sample_next_token_with_probs(
+    next_logits: torch.Tensor,
+    context_ids: torch.Tensor,
+    *,
+    temperature: float = 0.8,
+    top_k: int | None = 50,
+    top_p: float | None = 0.95,
+    repetition_penalty: float = 1.0,
+    top_n: int = 5,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, float, list[tuple[int, float]]]:
+    """Sample a single next token and return its softmax probability plus top-N candidates."""
+    logits = next_logits.float()
+    if repetition_penalty != 1.0:
+        logits = apply_repetition_penalty(logits, context_ids, repetition_penalty)
+
+    if temperature <= 0.0:
+        display_probs = F.softmax(logits, dim=-1)
+        next_token = torch.argmax(logits, dim=-1, keepdim=True)
+    else:
+        scaled = logits / temperature
+        display_probs = F.softmax(scaled, dim=-1)
+        filtered = scaled.clone()
+        if top_k is not None and 0 < top_k < filtered.size(-1):
+            kth_vals, _ = torch.topk(filtered, top_k, dim=-1)
+            cutoff = kth_vals[:, [-1]]
+            filtered = filtered.masked_fill(filtered < cutoff, float("-inf"))
+        if top_p is not None and 0.0 < top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(
+                filtered, descending=True, dim=-1
+            )
+            sorted_probs = F.softmax(sorted_logits, dim=-1)
+            cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+            sorted_remove = cumulative_probs > top_p
+            sorted_remove[:, 1:] = sorted_remove[:, :-1].clone()
+            sorted_remove[:, 0] = False
+            remove_mask = sorted_remove.scatter(1, sorted_indices, sorted_remove)
+            filtered = filtered.masked_fill(remove_mask, float("-inf"))
+        sample_probs = F.softmax(filtered, dim=-1)
+        next_token = torch.multinomial(sample_probs, num_samples=1, generator=generator)
+
+    chosen_id = int(next_token[0, 0].item())
+    chosen_prob = float(display_probs[0, chosen_id].item())
+    k = max(0, min(int(top_n), int(display_probs.size(-1))))
+    if k > 0:
+        top_vals, top_idxs = torch.topk(display_probs[0], k=k)
+        top_candidates = [
+            (int(tid.item()), float(prob.item()))
+            for tid, prob in zip(top_idxs, top_vals)
+        ]
+    else:
+        top_candidates = []
+    return next_token, chosen_prob, top_candidates
+
 
