@@ -44,6 +44,9 @@ small-llm-lab/
 │   ├── train.py                         # 共通事前学習スクリプト（DDP / Muon / --init-from）
 │   ├── train_tokenizer.py               # 日本語 32k BPE トークナイザー学習
 │   ├── upcycle.py                       # Dense 100M -> 300M-A100M MoE+MTP Drop-Upcycling 変換
+│   ├── web_chat.py                      # ローカル Web チャット GUI バックエンド (FastAPI + SSE)
+│   ├── static/
+│   │   └── index.html                   # Web 版 Gemini 風オフライン UI（単一 HTML/CSS/JS）
 │   └── model/
 │       ├── config.py                    # ModelConfig（Dense / MoE / MTP 統合）
 │       ├── layers.py                    # RMSNorm, RoPE, CausalSelfAttention, MLP, TransformerBlock
@@ -56,7 +59,9 @@ small-llm-lab/
 │   ├── test_gpu_autotune_and_safe_ckpt.py # GPU 自動最適化・5分保存・2世代復旧テスト
 │   ├── test_eval_ja.py                  # BPB / JCommonsenseQA / 比較テーブルテスト
 │   ├── test_kaggle_ddp_anneal.py        # Kaggle DDP・Annealing・HF 同期・リアルタイムログテスト
-│   └── test_moe_mtp_muon_upcycle.py     # MoE / MTP / Drop-Upcycling / Muon / HF Dataset 分離テスト
+│   ├── test_moe_mtp_muon_upcycle.py     # MoE / MTP / Drop-Upcycling / Muon / HF Dataset 分離テスト
+│   └── test_web_chat.py                 # Web チャット GUI・SSE・1問1答・repetition_penalty テスト
+├── start_chat_gui.bat                   # Windows ワンクリック起動ランチャー
 ├── requirements.txt
 └── README.md
 ```
@@ -322,7 +327,42 @@ python src/generate.py --checkpoint checkpoints/ja_300m_a100m_moe/latest.pt --pr
 
 ---
 
-## 7. テストの実行
+## 7. ローカル Web チャット GUI（Web 版 Gemini 風 UI）
+
+SFT 済みの自作モデル（**Dense 100M** および **300M-A100M MoE+MTP** の両方）とブラウザ上で快適に会話・比較できる、オフライン対応の軽量ローカルチャット GUI です。Node.js ビルドや外部 CDN は不要です。
+
+### 起動方法
+
+**Windows 11（ワンクリック起動）**:
+
+リポジトリ直下の [start_chat_gui.bat](start_chat_gui.bat) をダブルクリックします。`.venv\Scripts\python.exe` を自動検出し（無い場合はシステムの `python` へフォールバック）、既定ブラウザで `http://127.0.0.1:7860` を自動で開きます。
+
+**CLI から直接起動**:
+
+```bash
+# checkpoints/ 配下のモデルを自動検出して起動
+python src/web_chat.py --open-browser
+
+# チェックポイントとトークナイザーを明示指定（T4 等では --dtype fp16）
+python src/web_chat.py \
+  --checkpoint checkpoints/ja_300m_a100m_moe/latest.pt \
+  --tokenizer artifacts/tokenizer_ja_32k \
+  --dtype auto \
+  --port 7860 \
+  --open-browser
+```
+
+### 主な機能
+
+- **モデル自動検出 & VRAM 安全ホットスワップ**: `--models-dir`（デフォルト `checkpoints`）配下の `latest.pt` / `*.pt` を自動検出し、UI 上部のドロップダウンから Dense ↔ MoE+MTP を切り替え可能。切替時には旧モデルを解放して `torch.cuda.empty_cache()` を実行するため、12GB VRAM（RTX 3060）でも安全に比較できます。トークナイザーはチェックポイント設定や近傍の `tokenizer/` から自動解決します。
+- **1問1答モード & ワンクリックリセット**: 小型モデル向けに「1問1答モード（送信ごとにモデルへ渡す履歴をリセット）」トグルスイッチと、左サイドバー・入力バー横の「＋ 新しいチャット」ボタンを備えています。
+- **リアルタイム SSE ストリーミング & 即時停止**: 日本語マルチバイト UTF-8 が文字化けしないインクリメンタルデコードで 1 トークンずつ配信し、生成中は「停止」ボタンで即中断できます。完了時には `XX.X tok/s · NN tokens` バッジを表示します。
+- **生成パラメータ調整・やり直し・コピー**: 折りたたみ可能な設定ドロワーから `temperature` / `top_k` / `top_p` / `max_new_tokens` / `repetition_penalty` をスライダー調整可能。各回答の下に「コピー」「やり直し（再生成）」ボタンを配置しています。
+- **ローカル履歴保存 & テーマ切替**: 会話スレッド一覧は `chat_history/conversations.json`（`.gitignore` 済み）に保存され、ダーク / ライトモード切替・レスポンシブ表示に対応しています。
+
+---
+
+## 8. テストの実行
 
 CPU のみ・ネットワーク不要で数秒以内に完了するスモークテストが含まれています。
 

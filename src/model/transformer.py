@@ -375,6 +375,7 @@ class SmallLM(nn.Module):
         top_k: int | None = 50,
         top_p: float | None = 0.95,
         eos_token_id: int | None = None,
+        repetition_penalty: float = 1.0,
     ) -> torch.Tensor:
         if max_new_tokens <= 0:
             return input_ids
@@ -394,35 +395,14 @@ class SmallLM(nn.Module):
                 )
                 logits, _ = self(idx_cond)
                 next_logits = logits[:, -1, :].float()
-
-                if temperature <= 0.0:
-                    next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
-                else:
-                    next_logits = next_logits / temperature
-                    if top_k is not None and 0 < top_k < next_logits.size(-1):
-                        kth_vals, _ = torch.topk(next_logits, top_k, dim=-1)
-                        cutoff = kth_vals[:, [-1]]
-                        next_logits = next_logits.masked_fill(
-                            next_logits < cutoff, float("-inf")
-                        )
-                    if top_p is not None and 0.0 < top_p < 1.0:
-                        sorted_logits, sorted_indices = torch.sort(
-                            next_logits, descending=True, dim=-1
-                        )
-                        sorted_probs = F.softmax(sorted_logits, dim=-1)
-                        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
-                        sorted_remove = cumulative_probs > top_p
-                        sorted_remove[:, 1:] = sorted_remove[:, :-1].clone()
-                        sorted_remove[:, 0] = False
-                        remove_mask = sorted_remove.scatter(
-                            1, sorted_indices, sorted_remove
-                        )
-                        next_logits = next_logits.masked_fill(
-                            remove_mask, float("-inf")
-                        )
-
-                    probs = F.softmax(next_logits, dim=-1)
-                    next_token = torch.multinomial(probs, num_samples=1)
+                next_token = sample_next_token(
+                    next_logits,
+                    idx,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                )
 
                 if eos_token_id is not None:
                     next_token = torch.where(
@@ -440,3 +420,69 @@ class SmallLM(nn.Module):
         finally:
             if was_training:
                 self.train()
+
+
+def apply_repetition_penalty(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    repetition_penalty: float,
+) -> torch.Tensor:
+    """Apply CTRL/HF-style repetition penalty without mutating input logits.
+
+    Duplicate token IDs in ``token_ids`` are penalized exactly once per batch row.
+    """
+    if repetition_penalty <= 0.0:
+        raise ValueError(
+            f"repetition_penalty must be positive, got {repetition_penalty}"
+        )
+    if repetition_penalty == 1.0 or token_ids.numel() == 0:
+        return logits
+
+    scores = torch.gather(logits, 1, token_ids)
+    penalized = torch.where(
+        scores < 0,
+        scores * repetition_penalty,
+        scores / repetition_penalty,
+    )
+    out = logits.clone()
+    out.scatter_(1, token_ids, penalized)
+    return out
+
+
+def sample_next_token(
+    next_logits: torch.Tensor,
+    context_ids: torch.Tensor,
+    *,
+    temperature: float = 0.8,
+    top_k: int | None = 50,
+    top_p: float | None = 0.95,
+    repetition_penalty: float = 1.0,
+) -> torch.Tensor:
+    """Apply repetition penalty, temperature, top-k, and top-p sampling to next-token logits."""
+    logits = next_logits.float()
+    if repetition_penalty != 1.0:
+        logits = apply_repetition_penalty(logits, context_ids, repetition_penalty)
+
+    if temperature <= 0.0:
+        return torch.argmax(logits, dim=-1, keepdim=True)
+
+    logits = logits / temperature
+    if top_k is not None and 0 < top_k < logits.size(-1):
+        kth_vals, _ = torch.topk(logits, top_k, dim=-1)
+        cutoff = kth_vals[:, [-1]]
+        logits = logits.masked_fill(logits < cutoff, float("-inf"))
+    if top_p is not None and 0.0 < top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(
+            logits, descending=True, dim=-1
+        )
+        sorted_probs = F.softmax(sorted_logits, dim=-1)
+        cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
+        sorted_remove = cumulative_probs > top_p
+        sorted_remove[:, 1:] = sorted_remove[:, :-1].clone()
+        sorted_remove[:, 0] = False
+        remove_mask = sorted_remove.scatter(1, sorted_indices, sorted_remove)
+        logits = logits.masked_fill(remove_mask, float("-inf"))
+
+    probs = F.softmax(logits, dim=-1)
+    return torch.multinomial(probs, num_samples=1)
+

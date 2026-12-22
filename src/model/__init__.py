@@ -10,7 +10,7 @@ from src.model.layers import (
 )
 from src.model.moe import MoEMLP
 from src.model.mtp import MTPHead
-from src.model.transformer import SmallLM
+from src.model.transformer import SmallLM, apply_repetition_penalty, sample_next_token
 
 __all__ = [
     "CausalSelfAttention",
@@ -22,6 +22,8 @@ __all__ = [
     "RotaryEmbedding",
     "SmallLM",
     "TransformerBlock",
+    "apply_repetition_penalty",
     "apply_rotary_emb",
     "repeat_kv",
+    "sample_next_token",
 ]
