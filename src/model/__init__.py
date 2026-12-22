@@ -10,7 +10,12 @@ from src.model.layers import (
 )
 from src.model.moe import MoEMLP
 from src.model.mtp import MTPHead
-from src.model.transformer import SmallLM, apply_repetition_penalty, sample_next_token
+from src.model.transformer import (
+    SmallLM,
+    apply_repetition_penalty,
+    sample_next_token,
+    sample_next_token_with_probs,
+)
 
 __all__ = [
     "CausalSelfAttention",
@@ -26,4 +31,5 @@ __all__ = [
     "apply_rotary_emb",
     "repeat_kv",
     "sample_next_token",
+    "sample_next_token_with_probs",
 ]
