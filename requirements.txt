@@ -6,5 +6,8 @@ datasets>=2.19.0
 huggingface_hub>=0.23.0
 tqdm>=4.66.0
 pytest>=8.0.0
+fastapi>=0.110.0
+uvicorn>=0.29.0
+httpx>=0.27.0
 # Optional for SentencePiece-based Japanese/English tokenizers:
 # sentencepiece>=0.2.0
