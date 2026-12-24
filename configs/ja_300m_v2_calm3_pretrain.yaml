@@ -1,0 +1,82 @@
+# 第 2 世代 日本語 300M Dense 事前学習設定 (ja_300m_v2)
+# アーキテクチャ: mHC (4 streams, Sinkhorn-Knopp) + QK-Norm + Gated Attention + MTP (t+2)
+# トークナイザー: cyberagent/calm3-22b-chat (vocab_size=65024 <= uint16 max 65535)
+# TPU v5e-8 / Colab TPU / Colab GPU (A100・L4等) / Kaggle GPU (T4x2 DDP) で相互レジューム可能。
+
+seed: 42
+
+data:
+  data_dir: /tmp/ja_300m_v2_data
+  tokenizer_name: cyberagent/calm3-22b-chat
+  val_ratio: 0.005
+  max_tokens: 3000000000
+
+model:
+  vocab_size: 65024
+  d_model: 1024
+  n_layers: 20
+  n_heads: 16
+  n_kv_heads: 4
+  mlp_hidden_dim: 2816
+  max_seq_len: 2048
+  rope_theta: 10000.0
+  norm_eps: 1.0e-6
+  dropout: 0.0
+  tie_word_embeddings: true
+  # Gen-2 flags
+  use_mhc: true
+  mhc_num_streams: 4
+  mhc_sinkhorn_iters: 10
+  use_qk_norm: true
+  use_gated_attention: true
+  # 学習専用 MTP ヘッド（推論・評価時は自動スキップ）
+  num_mtp_heads: 1
+  mtp_loss_weight: 0.3
+
+train:
+  device: auto
+  auto_gpu: true
+  abort_on_t4: true
+  dtype: bf16
+  compile: false
+  grad_checkpointing: true
+  # グローバル有効バッチサイズ = 128 seqs (262,144 tok/step)
+  # TPU 8チップ: micro=8 x accum=2 x 8 = 128 | T4x2: auto_gpu/DDPで128維持 | A100: auto_gpuで128維持
+  micro_batch_size: 8
+  grad_accum_steps: 16
+  target_tokens: 3000000000
+  max_steps: null
+  # TPU <-> GPU 間での相互レジューム互換性のため標準 AdamW をデフォルト使用
+  optimizer: adamw
+  learning_rate: 3.0e-4
+  min_lr: 3.0e-5
+  warmup_steps: 400
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  grad_clip: 1.0
+  num_workers: 2
+  log_interval: 10
+  eval_interval: 250
+  eval_steps: 20
+  sample_interval: 500
+  save_interval: 500
+  save_interval_minutes: 15.0
+  local_ckpt_staging_dir: /tmp/small_llm_ckpt
+  keep_last_checkpoints: 1
+  max_wall_minutes: null
+  init_from: null
+  hf_repo_id: yakit/ja-300m-v2-base
+  hf_upload_interval_minutes: 180.0
+  checkpoint_dir: /tmp/checkpoints/ja_300m_v2_base
+  auto_resume: true
+
+sampling:
+  prompts:
+    - "日本の四季には"
+    - "人工知能とは、"
+    - "昔々あるところに、"
+  max_new_tokens: 96
+  temperature: 0.8
+  top_k: 50
+  top_p: 0.95

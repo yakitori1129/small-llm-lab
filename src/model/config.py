@@ -36,6 +36,13 @@ class ModelConfig:
     num_mtp_heads: int = 0
     mtp_loss_weight: float = 0.3
 
+    # Gen-2 enhancements (all default False for 100% Gen-1 backward compatibility)
+    use_mhc: bool = False
+    mhc_num_streams: int = 4
+    mhc_sinkhorn_iters: int = 10
+    use_qk_norm: bool = False
+    use_gated_attention: bool = False
+
     def __post_init__(self) -> None:
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
@@ -78,6 +85,16 @@ class ModelConfig:
             raise ValueError(f"mtp_loss_weight must be >= 0, got {self.mtp_loss_weight}")
         if self.router_z_loss_coef < 0.0:
             raise ValueError(f"router_z_loss_coef must be >= 0, got {self.router_z_loss_coef}")
+
+        if self.use_mhc:
+            if self.mhc_num_streams < 1:
+                raise ValueError(
+                    f"mhc_num_streams must be >= 1, got {self.mhc_num_streams}"
+                )
+            if self.mhc_sinkhorn_iters < 1:
+                raise ValueError(
+                    f"mhc_sinkhorn_iters must be >= 1, got {self.mhc_sinkhorn_iters}"
+                )
 
         if self.use_moe:
             if not 0 <= self.moe_start_layer <= self.n_layers:

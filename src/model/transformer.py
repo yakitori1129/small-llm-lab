@@ -11,12 +11,13 @@ from torch.utils.checkpoint import checkpoint
 
 from src.model.config import ModelConfig
 from src.model.layers import MLP, RMSNorm, RotaryEmbedding, TransformerBlock
+from src.model.mhc import MHCStreamMerge
 from src.model.moe import MoEMLP
 from src.model.mtp import MTPHead
 
 
 class SmallLM(nn.Module):
-    """Minimal modern Dense / MoE+MTP Transformer language model."""
+    """Minimal modern Dense / MoE+MTP / Gen-2 (mHC + QK-Norm + Gated Attn) Transformer LM."""
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -34,6 +35,11 @@ class SmallLM(nn.Module):
         self.layers = nn.ModuleList(
             [self._build_block(i, config) for i in range(config.n_layers)]
         )
+        self.mhc_merge = (
+            MHCStreamMerge(num_streams=config.mhc_num_streams)
+            if config.use_mhc
+            else None
+        )
         self.norm = RMSNorm(config.d_model, eps=config.norm_eps)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         self.mtp_heads = nn.ModuleList(
@@ -47,6 +53,8 @@ class SmallLM(nn.Module):
         for layer in self.layers:
             if hasattr(layer, "attn") and hasattr(layer.attn, "wo"):
                 nn.init.normal_(layer.attn.wo.weight, mean=0.0, std=residual_std)
+            if hasattr(layer, "attn") and hasattr(layer.attn, "attn_gate"):
+                nn.init.constant_(layer.attn.attn_gate.bias, 1.0)
             if isinstance(layer.mlp, MoEMLP):
                 nn.init.normal_(layer.mlp.router.weight, mean=0.0, std=router_std)
                 for expert in (*layer.mlp.shared_experts, *layer.mlp.routed_experts):
@@ -56,6 +64,8 @@ class SmallLM(nn.Module):
 
         for head in self.mtp_heads:
             nn.init.normal_(head.block.attn.wo.weight, mean=0.0, std=residual_std)
+            if hasattr(head.block.attn, "attn_gate"):
+                nn.init.constant_(head.block.attn.attn_gate.bias, 1.0)
             if hasattr(head.block.mlp, "down_proj"):
                 nn.init.normal_(head.block.mlp.down_proj.weight, mean=0.0, std=residual_std)
 
@@ -128,6 +138,8 @@ class SmallLM(nn.Module):
             )
 
         x = self.drop(self.tok_embeddings(input_ids))
+        if self.mhc_merge is not None:
+            x = x.unsqueeze(2).expand(-1, -1, self.config.mhc_num_streams, -1).contiguous()
         cos, sin = self.rope(seq_len, device=x.device)
         z_losses: list[torch.Tensor] = []
 
@@ -181,6 +193,8 @@ class SmallLM(nn.Module):
                     if collect_z_loss and self.training and z is not None:
                         z_losses.append(z)
 
+        if self.mhc_merge is not None:
+            x = self.mhc_merge(x)
         return self.norm(x), z_losses
 
     def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
