@@ -1523,6 +1523,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Upload latest.pt to HF Hub every N minutes (default: 20.0; <=0 disables periodic upload).",
     )
+    parser.add_argument(
+        "--keep-last-checkpoints",
+        type=int,
+        default=None,
+        help="Number of step_*.pt checkpoints to keep locally (e.g. 1 for Kaggle 20GB limit).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1572,6 +1578,8 @@ def main(argv: list[str] | None = None) -> None:
         train_section["hf_repo_id"] = args.hf_repo_id
     if args.hf_upload_interval_minutes is not None:
         train_section["hf_upload_interval_minutes"] = args.hf_upload_interval_minutes
+    if args.keep_last_checkpoints is not None:
+        train_section["keep_last_checkpoints"] = args.keep_last_checkpoints
 
     try:
         train(config)

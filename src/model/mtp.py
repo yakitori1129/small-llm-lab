@@ -15,7 +15,7 @@ class MTPHead(nn.Module):
         self.h_norm = RMSNorm(config.d_model, eps=config.norm_eps)
         self.emb_norm = RMSNorm(config.d_model, eps=config.norm_eps)
         self.enorm_proj = nn.Linear(2 * config.d_model, config.d_model, bias=False)
-        self.block = TransformerBlock(config, mlp_cls=MLP)
+        self.block = TransformerBlock(config, mlp_cls=MLP, use_mhc=False)
         self.head_norm = RMSNorm(config.d_model, eps=config.norm_eps)
 
     def forward(

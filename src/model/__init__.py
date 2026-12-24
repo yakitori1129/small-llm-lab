@@ -8,6 +8,11 @@ from src.model.layers import (
     apply_rotary_emb,
     repeat_kv,
 )
+from src.model.mhc import (
+    MHCConnection,
+    MHCStreamMerge,
+    sinkhorn_knopp_doubly_stochastic,
+)
 from src.model.moe import MoEMLP
 from src.model.mtp import MTPHead
 from src.model.transformer import (
@@ -19,6 +24,8 @@ from src.model.transformer import (
 
 __all__ = [
     "CausalSelfAttention",
+    "MHCConnection",
+    "MHCStreamMerge",
     "MLP",
     "MoEMLP",
     "MTPHead",
@@ -32,4 +39,5 @@ __all__ = [
     "repeat_kv",
     "sample_next_token",
     "sample_next_token_with_probs",
+    "sinkhorn_knopp_doubly_stochastic",
 ]

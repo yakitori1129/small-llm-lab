@@ -5,6 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.model.config import ModelConfig
+from src.model.mhc import MHCConnection
 
 
 class RMSNorm(nn.Module):
@@ -93,7 +94,7 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal self-attention with GQA, RoPE, and PyTorch SDPA."""
+    """Multi-head causal self-attention with GQA, RoPE, optional QK-Norm, Gated Attention, and SDPA."""
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -102,10 +103,22 @@ class CausalSelfAttention(nn.Module):
         self.n_rep = self.n_heads // self.n_kv_heads
         self.head_dim = config.head_dim
         self.dropout = config.dropout
+        self.use_qk_norm = bool(config.use_qk_norm)
+        self.use_gated_attention = bool(config.use_gated_attention)
 
         self.wq = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
         self.wv = nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        if self.use_qk_norm:
+            self.q_norm = RMSNorm(self.head_dim, eps=config.norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=config.norm_eps)
+        if self.use_gated_attention:
+            self.attn_gate = nn.Linear(
+                config.d_model,
+                self.n_heads * self.head_dim,
+                bias=True,
+            )
+            nn.init.constant_(self.attn_gate.bias, 1.0)
         self.wo = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
         self.resid_dropout = nn.Dropout(config.dropout)
 
@@ -114,6 +127,10 @@ class CausalSelfAttention(nn.Module):
         q = self.wq(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(x).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        if self.use_qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         q, k = apply_rotary_emb(q, k, cos, sin)
         k = repeat_kv(k, self.n_rep)
@@ -129,6 +146,8 @@ class CausalSelfAttention(nn.Module):
             is_causal=True,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        if self.use_gated_attention:
+            attn_out = attn_out * torch.sigmoid(self.attn_gate(x))
         return self.resid_dropout(self.wo(attn_out))
 
 
@@ -152,19 +171,30 @@ class MLP(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    """Loosely coupled pre-norm Transformer block for Dense/MoE/Looped designs."""
+    """Loosely coupled pre-norm Transformer block for Dense/MoE/mHC designs."""
 
     def __init__(
         self,
         config: ModelConfig,
         mlp_cls: type[nn.Module] = MLP,
         mlp: nn.Module | None = None,
+        use_mhc: bool | None = None,
     ) -> None:
         super().__init__()
+        self.use_mhc = bool(config.use_mhc) if use_mhc is None else bool(use_mhc)
         self.attn_norm = RMSNorm(config.d_model, eps=config.norm_eps)
         self.attn = CausalSelfAttention(config)
         self.ffn_norm = RMSNorm(config.d_model, eps=config.norm_eps)
         self.mlp = mlp if mlp is not None else mlp_cls(config)
+        if self.use_mhc:
+            self.mhc_attn = MHCConnection(
+                num_streams=config.mhc_num_streams,
+                sinkhorn_iters=config.mhc_sinkhorn_iters,
+            )
+            self.mhc_ffn = MHCConnection(
+                num_streams=config.mhc_num_streams,
+                sinkhorn_iters=config.mhc_sinkhorn_iters,
+            )
 
     def forward(
         self,
@@ -173,6 +203,19 @@ class TransformerBlock(nn.Module):
         sin: torch.Tensor,
         track_aux: bool = True,
     ) -> torch.Tensor:
+        if self.use_mhc:
+            attn_in = self.attn_norm(self.mhc_attn.read(x))
+            attn_out = self.attn(attn_in, cos, sin)
+            x = self.mhc_attn.write(x, attn_out)
+
+            ffn_in = self.ffn_norm(self.mhc_ffn.read(x))
+            if getattr(self.mlp, "accepts_track_aux", False):
+                ffn_out = self.mlp(ffn_in, track_aux=track_aux)
+            else:
+                ffn_out = self.mlp(ffn_in)
+            x = self.mhc_ffn.write(x, ffn_out)
+            return x
+
         x = x + self.attn(self.attn_norm(x), cos, sin)
         normed = self.ffn_norm(x)
         if getattr(self.mlp, "accepts_track_aux", False):

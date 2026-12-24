@@ -127,6 +127,92 @@ def upload_checkpoint_to_hf(
         return False
 
 
+def upload_progress_json_to_hf(
+    repo_id: str,
+    progress_data: dict[str, Any],
+    *,
+    step: int | None = None,
+    path_in_repo: str | None = None,
+    token: str | None = None,
+    private: bool = True,
+    commit_message: str | None = None,
+) -> bool:
+    """Upload a lightweight JSON progress snapshot (e.g. progress/step_XXXXXX.json) to HF Hub."""
+    resolved_token = get_hf_token(token)
+    if not is_hf_sync_enabled(repo_id, resolved_token) or HfApi is None:
+        return False
+
+    repo = str(repo_id).strip()
+    if path_in_repo is None:
+        resolved_step = int(step if step is not None else progress_data.get("step", 0))
+        target_path = f"progress/step_{resolved_step:06d}.json"
+    else:
+        target_path = str(path_in_repo)
+
+    tmp_path = Path("/tmp") / f".hf_progress_{os.getpid()}_{id(progress_data)}.json"
+    try:
+        tmp_path.write_text(
+            json.dumps(progress_data, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        api: Any = HfApi(token=resolved_token)
+        api.create_repo(
+            repo_id=repo,
+            repo_type="model",
+            private=private,
+            exist_ok=True,
+        )
+        api.upload_file(
+            path_or_fileobj=str(tmp_path),
+            path_in_repo=target_path,
+            repo_id=repo,
+            repo_type="model",
+            commit_message=commit_message or f"Progress {target_path}",
+        )
+        print(f"[hf_sync] Uploaded progress snapshot -> hf://{repo}/{target_path}", flush=True)
+        return True
+    except Exception as exc:
+        print(
+            f"[hf_sync] Warning: failed to upload progress JSON to {repo} "
+            f"({type(exc).__name__}: {exc}); continuing.",
+            flush=True,
+        )
+        return False
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def squash_hf_repo_history(
+    repo_id: str,
+    *,
+    token: str | None = None,
+    repo_type: str = "model",
+    commit_message: str = "Squash repository history at session end",
+) -> bool:
+    """Compact HF Hub git history once at session end via super_squash_history."""
+    resolved_token = get_hf_token(token)
+    if not is_hf_sync_enabled(repo_id, resolved_token) or HfApi is None:
+        return False
+
+    repo = str(repo_id).strip()
+    try:
+        api: Any = HfApi(token=resolved_token)
+        api.super_squash_history(
+            repo_id=repo,
+            repo_type=repo_type,
+            commit_message=commit_message,
+        )
+        print(f"[hf_sync] Squashed commit history for hf://{repo}", flush=True)
+        return True
+    except Exception as exc:
+        print(
+            f"[hf_sync] Warning: super_squash_history failed for {repo} "
+            f"({type(exc).__name__}: {exc}); continuing.",
+            flush=True,
+        )
+        return False
+
+
 def upload_token_dataset_to_hf(
     data_dir: str | Path,
     repo_id: str,

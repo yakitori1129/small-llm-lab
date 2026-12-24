@@ -20,14 +20,17 @@ small-llm-lab/
 │   ├── colab_ja_100m_pretrain.yaml      # 日本語 100M 事前学習用（ClimbMix-Ja）
 │   ├── colab_ja_100m_sft.yaml           # 日本語 100M SFT 用（databricks-dolly-15k-ja）
 │   ├── kaggle_ja_100m_anneal_t4x2.yaml    # Kaggle T4×2 DDP 仕上げ継続学習（Annealing）用
-│   └── ja_300m_a100m_moe_upcycle.yaml     # 日本語 300M-A100M MoE+MTP+Muon 継続学習用
+│   ├── ja_300m_a100m_moe_upcycle.yaml     # 日本語 300M-A100M MoE+MTP+Muon 継続学習用
+│   └── ja_300m_v2_calm3_pretrain.yaml     # 第2世代 日本語 300M Dense (mHC+QK-Norm+Gated Attn+MTP)
 ├── notebooks/
 │   ├── train_colab.ipynb                # 英語 TinyStories 用ランチャー
 │   ├── 01_prepare_ja_data_cpu.ipynb     # [CPU] 日本語 32k トークナイザー＆前処理（分割安全転送）
 │   ├── 02_train_ja_100m_gpu.ipynb       # [GPU] 全 Colab GPU 自動最適化 事前学習＆SFT
 │   ├── 03_anneal_kaggle_t4x2.ipynb      # [Kaggle T4×2] DDP 仕上げ継続学習＋HF Hub 自動同期
 │   ├── 04_prepare_tokens_hf_cpu.ipynb   # [CPU] トークンデータ生成＆HF Dataset アップロード
-│   └── 05_train_moe_upcycle_universal.ipynb # [Colab/Kaggle共通] 300M-A100M MoE+MTP 継続学習
+│   ├── 05_train_moe_upcycle_universal.ipynb # [Colab/Kaggle共通] 300M-A100M MoE+MTP 継続学習
+│   ├── 06_prepare_calm3_tokens_cpu.ipynb # [CPU] calm3 (uint16) 3.0B データ生成＆HF Dataset 保存
+│   └── 07_train_ja_300m_v2_universal.ipynb # [TPU/GPU全環境] ja_300m_v2 相互レジューム学習
 ├── src/
 │   ├── chat.py                          # SFT 済みモデルの対話 CLI
 │   ├── chat_format.py                   # チャット特殊トークン＆Loss Masking 共通定義
@@ -36,20 +39,22 @@ small-llm-lab/
 │   ├── eval_ja.py                       # 日本語評価（BPB / PPL / JCommonsenseQA / モデル比較）
 │   ├── generate.py                      # チェックポイントからの推論 CLI
 │   ├── gpu_autotune.py                  # GPU 自動検出・T4 ガード・DDP バッチ自動最適化
-│   ├── hf_sync.py                       # Hugging Face Hub (Model/Dataset 分割) 自動同期
+│   ├── hf_sync.py                       # Hugging Face Hub (Model/Dataset/Progress/Squash) 同期
 │   ├── optim.py                         # ハイブリッド Muon (NS-5) ＋ AdamW オプティマイザ
 │   ├── prepare_anneal_data.py           # 混合トークン生成（--log-interval-sec / --push-hf-dataset）
 │   ├── prepare_data.py                  # ストリーミングデータ前処理
 │   ├── sft.py                           # SFT（チャット化）学習スクリプト（metrics.jsonl 出力）
 │   ├── train.py                         # 共通事前学習スクリプト（DDP / Muon / --init-from）
+│   ├── train_tpu.py                     # TPU (torch_xla) 学習ランナー（CPU 互換 latest.pt 保存）
 │   ├── train_tokenizer.py               # 日本語 32k BPE トークナイザー学習
 │   ├── upcycle.py                       # Dense 100M -> 300M-A100M MoE+MTP Drop-Upcycling 変換
 │   ├── web_chat.py                      # ローカル Web チャット GUI バックエンド (FastAPI + SSE)
 │   ├── static/
 │   │   └── index.html                   # Web 版 Gemini 風オフライン UI（単一 HTML/CSS/JS）
 │   └── model/
-│       ├── config.py                    # ModelConfig（Dense / MoE / MTP 統合）
+│       ├── config.py                    # ModelConfig（Dense / MoE / MTP / mHC / QK-Norm / Gated Attn）
 │       ├── layers.py                    # RMSNorm, RoPE, CausalSelfAttention, MLP, TransformerBlock
+│       ├── mhc.py                       # mHC (Sinkhorn-Knopp 二重確率行列残差ストリーム)
 │       ├── moe.py                       # 細粒度 Shared Expert MoE + ALF-LB + Router Z-Loss
 │       ├── mtp.py                       # 学習専用 Multi-Token Prediction (t+2) ヘッド
 │       └── transformer.py               # SmallLM
@@ -60,7 +65,8 @@ small-llm-lab/
 │   ├── test_eval_ja.py                  # BPB / JCommonsenseQA / 比較テーブルテスト
 │   ├── test_kaggle_ddp_anneal.py        # Kaggle DDP・Annealing・HF 同期・リアルタイムログテスト
 │   ├── test_moe_mtp_muon_upcycle.py     # MoE / MTP / Drop-Upcycling / Muon / HF Dataset 分離テスト
-│   └── test_web_chat.py                 # Web チャット GUI・SSE・1問1答・repetition_penalty テスト
+│   ├── test_web_chat.py                 # Web チャット GUI・SSE・確率可視化・アリーナ比較テスト
+│   └── test_v2_architecture.py          # Gen-2 mHC・QK-Norm・Gated Attn・TPU/GPU 互換テスト
 ├── start_chat_gui.bat                   # Windows ワンクリック起動ランチャー
 ├── requirements.txt
 └── README.md
@@ -364,7 +370,28 @@ python src/web_chat.py \
 
 ---
 
-## 8. テストの実行
+## 8. 第 2 世代 日本語 300M Dense (`ja_300m_v2`) — mHC / QK-Norm / Gated Attn / TPU・GPU 全環境対応
+
+[configs/ja_300m_v2_calm3_pretrain.yaml](configs/ja_300m_v2_calm3_pretrain.yaml) を用いた第 2 世代の日本語 300M Dense 事前学習パイプラインです。新フラグはすべてデフォルト `False` のため、既存の Gen-1 Dense・MoE チェックポイントとの後方互換性を 100% 維持しています。
+
+- **mHC (`src/model/mhc.py`, DeepSeek arXiv:2512.24880)**: `use_mhc=true`, `mhc_num_streams=4` により残差ストリームを並列拡張し、読み出し (`H_pre`)・書き戻し (`H_post`)・ストリーム間混合 (`H_res`) を学習。`H_res` は `fp32` の微分可能な Sinkhorn-Knopp 反復で二重確率行列へ射影し、初期状態は恒等写像に近く初期化して信号爆発を防ぎます。
+- **QK-Norm / Gated Attention / MTP**: `use_qk_norm=true`（RoPE 前の head_dim RMSNorm）と `use_gated_attention=true`（Attention 出力への sigmoid ゲート、初期バイアス `1.0`）、学習専用の `num_mtp_heads=1`（`mtp_loss_weight=0.3`）を併用可能。すべて静的シェイプの標準 PyTorch 演算で実装しており TPU (XLA) と GPU (CUDA) の両方で動作します。
+- **`cyberagent/calm3-22b-chat` トークナイザー (`vocab_size=65024`)**: `uint16` 上限（65,535）以下のため既存の低 RAM `uint16` memmap パイプラインをそのまま活用できます。
+- **TPU ↔ GPU シームレス相互レジューム (`src/train_tpu.py` + `src/train.py`)**: 標準 `adamw` と CPU テンソル化した共通スキーマの `latest.pt` により、Kaggle `TPU v5e-8` / Colab TPU で途中まで学習したチェックポイントをそのまま Colab A100 や Kaggle T4×2 で再開でき、逆方向も動作します。グローバル有効バッチサイズは全環境で `128 seqs`（`262,144 tok/step`）を維持します。
+
+### 実行手順（ノートブック 2 本）
+
+1. **データ準備（CPU）**: [notebooks/06_prepare_calm3_tokens_cpu.ipynb](notebooks/06_prepare_calm3_tokens_cpu.ipynb)
+   - `cyberagent/calm3-22b-chat` を取得し `vocab_size <= 65535` を assert 検証。
+   - `3.0B` トークン（デフォルト: ClimbMix-Ja 70% / Wikipedia 20% / Magpie 10%）を `uint16`・1GB 分割で Private Dataset（`yakit/ja-300m-v2-calm3-data`、`tokenizer/` 同梱）へアップロード。
+2. **学習実行（TPU / GPU 自動判別）**: [notebooks/07_train_ja_300m_v2_universal.ipynb](notebooks/07_train_ja_300m_v2_universal.ipynb)
+   - Kaggle TPU / Colab TPU / Colab GPU / Kaggle GPU の 4 パターンを自動判別し、`src/train_tpu.py` または `src/train.py`（`torchrun`）を自動起動。
+   - バックグラウンドスレッドで 20 分ごとに軽量進捗 JSON (`progress/step_XXXXXX.json`) を HF Model Repo (`yakit/ja-300m-v2-base`) へ送信し、重い `latest.pt` は **180 分（3 時間）ごと**・`keep_last_checkpoints=1` で保存。終了時 `finally:` で最終 `latest.pt`・`metrics.jsonl`・最終進捗 JSON を上げた直後に **1 回だけ `super_squash_history`** を実行します。
+   - 真の Colab 環境（`IS_COLAB=True` かつ `not IS_KAGGLE`）のみ終了/エラー時に 60 秒待機後 `runtime.unassign()` を実行します。
+
+---
+
+## 9. テストの実行
 
 CPU のみ・ネットワーク不要で数秒以内に完了するスモークテストが含まれています。
 
