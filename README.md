@@ -307,7 +307,7 @@ python src/upcycle.py \
 
 ### Step C: Colab / Kaggle 両対応 MoE 継続学習 ＆ 評価・SFT・対話
 
-[notebooks/05_train_moe_upcycle_universal.ipynb](notebooks/05_train_moe_upcycle_universal.ipynb) を開くと環境（Colab A100/L4/H100 単一 GPU または Kaggle T4×2 DDP）を自動判別し、HF Secrets の `HF_TOKEN` を使って HF Dataset から事前作成済みトークンデータを高速ダウンロードしたうえで、HF Model リポジトリへの自動レジューム＋ 20 分ごとの定期バックアップ付きで学習を実行します。
+[notebooks/05_train_moe_upcycle_universal.ipynb](notebooks/05_train_moe_upcycle_universal.ipynb) を開くと環境（Colab A100/L4/H100 単一 GPU または Kaggle T4×2 DDP）を自動判別し、HF Secrets の `HF_TOKEN` を使って HF Dataset から事前作成済みトークンデータを高速ダウンロードしたうえで、HF Model リポジトリへの自動レジューム＋ 20 分ごとの定期バックアップ付きで学習を実行します。設定セルの `MAX_WALL_MINUTES = None`（Colab フォーム編集対応）で分単位の自動終了タイマーを指定でき、未指定時は Colab=時間制限なし / Kaggle=安全上限（GPU: `630` 分 / TPU: `500` 分、上限超過時は警告付きで自動クランプ）、終了時 `finally:` で `latest.pt`・`metrics.jsonl`・最終進捗 JSON を HF へアップロード → `super_squash_history` → 真の Colab 環境のみ自動切断します。
 
 ```bash
 # 例 1: Colab 単一 GPU (A100 / L4 / H100 等)
@@ -388,6 +388,9 @@ python src/web_chat.py \
    - Kaggle TPU / Colab TPU / Colab GPU / Kaggle GPU の 4 パターンを自動判別し、`src/train_tpu.py` または `src/train.py`（`torchrun`）を自動起動。
    - バックグラウンドスレッドで 20 分ごとに軽量進捗 JSON (`progress/step_XXXXXX.json`) を HF Model Repo (`yakit/ja-300m-v2-base`) へ送信し、重い `latest.pt` は **180 分（3 時間）ごと**・`keep_last_checkpoints=1` で保存。終了時 `finally:` で最終 `latest.pt`・`metrics.jsonl`・最終進捗 JSON を上げた直後に **1 回だけ `super_squash_history`** を実行します。
    - 真の Colab 環境（`IS_COLAB=True` かつ `not IS_KAGGLE`）のみ終了/エラー時に 60 秒待機後 `runtime.unassign()` を実行します。
+   - **分単位の自動終了タイマー（`MAX_WALL_MINUTES = None`, Colab フォーム編集対応）**:
+     - **数値を指定した場合（例: `120` や `180`）**: Colab / Kaggle のどちらでもその分数に達した時点で安全に自主終了し、`latest.pt`・`metrics.jsonl`・最終進捗 JSON を HF へアップロード → `super_squash_history` → 真の Colab 環境なら `runtime.unassign()` で自動切断します。Kaggle で安全上限（GPU: `630` 分 / TPU: `500` 分）を超えた値を指定した場合は、強制タイムアウト防止のため警告ログを出力して安全上限に自動クランプします。
+     - **未指定（`None` または空文字）の場合**: Colab は時間制限なし（完了まで実行）、Kaggle は安全上限（GPU: `630` 分 / TPU: `500` 分）を自動適用します。
 
 ---
 
