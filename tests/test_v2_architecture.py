@@ -14,7 +14,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.chat import generate_reply
-from src.config import find_latest_checkpoint, load_yaml_config
+from src.config import find_latest_checkpoint, load_yaml_config, resolve_max_wall_minutes
 from src.eval_ja import evaluate_checkpoint
 from src.generate import load_model_from_checkpoint
 from src.hf_sync import squash_hf_repo_history, upload_progress_json_to_hf
@@ -546,3 +546,159 @@ def test_hf_progress_squash_and_notebooks_06_07(monkeypatch: pytest.MonkeyPatch)
     assert "KEEP_LAST_CHECKPOINTS = 1" in src07
     assert "squash_hf_repo_history" in src07
     assert "runtime.unassign()" in src07
+    assert "MAX_WALL_MINUTES = None" in src07
+    assert "#@param" in src07
+    assert "resolve_max_wall_minutes" in src07
+    assert "630.0" in src07
+    assert "500.0" in src07
+    assert "--max-wall-minutes" in src07
+
+    nb05 = json.loads(
+        (_REPO_ROOT / "notebooks/05_train_moe_upcycle_universal.ipynb").read_text(encoding="utf-8")
+    )
+    assert nb05["nbformat"] == 4
+    src05 = "\n".join("".join(c["source"]) for c in nb05["cells"])
+    assert "MAX_WALL_MINUTES = None" in src05
+    assert "#@param" in src05
+    assert "resolve_max_wall_minutes" in src05
+    assert "630.0" in src05
+    assert "500.0" in src05
+    assert "upload_progress_json_to_hf" in src05
+    assert "squash_hf_repo_history" in src05
+    assert "IS_COLAB = (not IS_KAGGLE)" in src05
+
+
+def test_resolve_max_wall_minutes_colab_and_kaggle_caps() -> None:
+    # Unset on Colab GPU / TPU -> unlimited (None)
+    for raw in (None, "", "  ", "none", "None"):
+        for is_tpu in (False, True):
+            val, msg = resolve_max_wall_minutes(raw, is_kaggle=False, is_tpu=is_tpu)
+            assert val is None
+            assert "No wall-time limit" in msg
+
+    # Unset on Kaggle -> safe defaults (GPU: 630, TPU: 500)
+    for raw in (None, ""):
+        val_gpu, msg_gpu = resolve_max_wall_minutes(raw, is_kaggle=True, is_tpu=False)
+        assert val_gpu == pytest.approx(630.0)
+        assert "630.0" in msg_gpu
+        val_tpu, msg_tpu = resolve_max_wall_minutes(raw, is_kaggle=True, is_tpu=True)
+        assert val_tpu == pytest.approx(500.0)
+        assert "500.0" in msg_tpu
+
+    # Explicit numeric on Colab GPU / TPU -> exact float
+    for raw, expected in ((120, 120.0), (180.5, 180.5), ("180", 180.0)):
+        for is_tpu in (False, True):
+            val, msg = resolve_max_wall_minutes(raw, is_kaggle=False, is_tpu=is_tpu)
+            assert val == pytest.approx(expected)
+            assert f"{expected:.1f}" in msg
+
+    # Explicit numeric below cap on Kaggle -> kept as requested
+    val_k_gpu, _ = resolve_max_wall_minutes(180, is_kaggle=True, is_tpu=False)
+    assert val_k_gpu == pytest.approx(180.0)
+    val_k_tpu, _ = resolve_max_wall_minutes(300, is_kaggle=True, is_tpu=True)
+    assert val_k_tpu == pytest.approx(300.0)
+
+    # Explicit numeric above cap on Kaggle -> clamped with warning
+    val_clamped_gpu, msg_clamped_gpu = resolve_max_wall_minutes(
+        720, is_kaggle=True, is_tpu=False
+    )
+    assert val_clamped_gpu == pytest.approx(630.0)
+    assert "WARNING" in msg_clamped_gpu and "Clamping" in msg_clamped_gpu
+
+    val_clamped_tpu, msg_clamped_tpu = resolve_max_wall_minutes(
+        600, is_kaggle=True, is_tpu=True
+    )
+    assert val_clamped_tpu == pytest.approx(500.0)
+    assert "WARNING" in msg_clamped_tpu and "Clamping" in msg_clamped_tpu
+
+    # Invalid values raise ValueError
+    for bad in (0, -5, True, "abc", float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            resolve_max_wall_minutes(bad, is_kaggle=False, is_tpu=False)
+
+
+def test_train_tpu_max_wall_minutes_graceful_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tok_dir = tmp_path / "tok"
+    tok = _build_mini_ja_tokenizer(tok_dir, vocab_size=320)
+    data_dir = tmp_path / "data"
+    prepare_tokens_from_iterator(
+        _JA_CORPUS * 25,
+        tokenizer=tok,
+        output_dir=data_dir,
+        val_ratio=0.1,
+        max_tokens=1200,
+        seed=42,
+        chunk_size=128,
+    )
+
+    ckpt_dir = tmp_path / "ckpts_wall"
+    cfg: dict[str, Any] = {
+        "seed": 42,
+        "data": {"data_dir": str(data_dir), "tokenizer_name": str(tok_dir)},
+        "model": {
+            "vocab_size": len(tok),
+            "d_model": 32,
+            "n_layers": 2,
+            "n_heads": 4,
+            "n_kv_heads": 2,
+            "mlp_hidden_dim": 64,
+            "max_seq_len": 16,
+            "tie_word_embeddings": True,
+            "use_mhc": True,
+            "mhc_num_streams": 4,
+            "mhc_sinkhorn_iters": 10,
+            "use_qk_norm": True,
+            "use_gated_attention": True,
+            "num_mtp_heads": 1,
+            "mtp_loss_weight": 0.3,
+        },
+        "train": {
+            "device": "cpu",
+            "dtype": "fp32",
+            "auto_gpu": False,
+            "abort_on_t4": False,
+            "compile": False,
+            "grad_checkpointing": False,
+            "micro_batch_size": 2,
+            "grad_accum_steps": 1,
+            "max_steps": 5,
+            "max_wall_minutes": 5.0,
+            "optimizer": "adamw",
+            "learning_rate": 3e-4,
+            "min_lr": 3e-5,
+            "warmup_steps": 1,
+            "weight_decay": 0.01,
+            "beta1": 0.9,
+            "beta2": 0.95,
+            "grad_clip": 1.0,
+            "num_workers": 0,
+            "log_interval": 1,
+            "eval_interval": 5,
+            "eval_steps": 1,
+            "sample_interval": 0,
+            "save_interval": 5,
+            "save_interval_minutes": 0.0,
+            "local_ckpt_staging_dir": str(tmp_path / "staging"),
+            "keep_last_checkpoints": 1,
+            "checkpoint_dir": str(ckpt_dir),
+            "auto_resume": False,
+        },
+        "sampling": {"prompts": []},
+    }
+
+    calls = {"n": 0}
+
+    def _fake_monotonic() -> float:
+        calls["n"] += 1
+        # First call sets init_mono = 100.0; subsequent calls jump past 300s limit.
+        return 100.0 if calls["n"] == 1 else 450.0
+
+    monkeypatch.setattr("src.train_tpu.time.monotonic", _fake_monotonic)
+
+    res = run_tpu_training(cfg, rank=0, world_size=1, device=torch.device("cpu"), use_xla=False)
+    assert res["exit_reason"] == "max_wall_minutes"
+    assert res["final_step"] < 5
+    assert (ckpt_dir / "latest.pt").is_file()
+

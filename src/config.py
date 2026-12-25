@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+KAGGLE_GPU_MAX_WALL_MINUTES: float = 630.0
+KAGGLE_TPU_MAX_WALL_MINUTES: float = 500.0
 
 _SCIENTIFIC_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$")
 _STEP_CKPT_RE = re.compile(r"^step_(\d+)\.pt$")
@@ -106,3 +110,72 @@ def find_latest_checkpoint(checkpoint_dir: str | Path) -> Path | None:
     """Locate a checkpoint file directly or find the latest checkpoint in a directory."""
     candidates = list_checkpoint_candidates(checkpoint_dir)
     return candidates[0] if candidates else None
+
+
+def resolve_max_wall_minutes(
+    max_wall_minutes: Any,
+    *,
+    is_kaggle: bool,
+    is_tpu: bool = False,
+    kaggle_gpu_limit: float = KAGGLE_GPU_MAX_WALL_MINUTES,
+    kaggle_tpu_limit: float = KAGGLE_TPU_MAX_WALL_MINUTES,
+) -> tuple[float | None, str]:
+    """Parse MAX_WALL_MINUTES and apply Kaggle GPU/TPU safe limits."""
+    if max_wall_minutes is None:
+        parsed: float | None = None
+    elif isinstance(max_wall_minutes, bool):
+        raise ValueError(
+            "MAX_WALL_MINUTES must be a positive number, None, or empty string."
+        )
+    elif isinstance(max_wall_minutes, str):
+        raw = max_wall_minutes.strip()
+        if raw == "" or raw.lower() in {"none", "null"}:
+            parsed = None
+        else:
+            try:
+                parsed = float(raw)
+            except ValueError as exc:
+                raise ValueError(
+                    "MAX_WALL_MINUTES must be a positive number, None, or empty string."
+                ) from exc
+            if not math.isfinite(parsed) or parsed <= 0:
+                raise ValueError(
+                    "MAX_WALL_MINUTES must be a positive number, None, or empty string."
+                )
+    elif isinstance(max_wall_minutes, (int, float)):
+        parsed = float(max_wall_minutes)
+        if not math.isfinite(parsed) or parsed <= 0:
+            raise ValueError(
+                "MAX_WALL_MINUTES must be a positive number, None, or empty string."
+            )
+    else:
+        raise ValueError(
+            "MAX_WALL_MINUTES must be a positive number, None, or empty string."
+        )
+
+    kaggle_cap = float(kaggle_tpu_limit if is_tpu else kaggle_gpu_limit)
+    accel = "TPU" if is_tpu else "GPU"
+
+    if parsed is None:
+        if is_kaggle:
+            return (
+                kaggle_cap,
+                f"[wall-timer] Kaggle {accel} default safe limit applied: {kaggle_cap:.1f} min",
+            )
+        return (
+            None,
+            "[wall-timer] No wall-time limit (MAX_WALL_MINUTES is unset; will run until training completes).",
+        )
+
+    if is_kaggle and parsed > kaggle_cap:
+        return (
+            kaggle_cap,
+            f"[wall-timer] WARNING: Requested MAX_WALL_MINUTES={parsed:.1f} exceeds Kaggle {accel} "
+            f"safe limit ({kaggle_cap:.1f} min). Clamping to {kaggle_cap:.1f} min to avoid forced timeout.",
+        )
+
+    env_label = f"Kaggle {accel}" if is_kaggle else f"Colab/Local {accel}"
+    return (
+        parsed,
+        f"[wall-timer] Auto-stop timer enabled ({env_label}): {parsed:.1f} min",
+    )

@@ -552,7 +552,11 @@ def run_tpu_training(
             f"mtp={model_cfg.num_mtp_heads}",
             flush=True,
         )
-        print(f"[train_tpu] max_steps={max_steps:,} (planned_tokens={max_steps * tokens_per_step:,})", flush=True)
+        wall_tag = f" | max_wall={max_wall_minutes:.1f}m" if max_wall_minutes > 0 else ""
+        print(
+            f"[train_tpu] max_steps={max_steps:,} (planned_tokens={max_steps * tokens_per_step:,}){wall_tag}",
+            flush=True,
+        )
 
     raw_model.train()
     train_epoch = 0
@@ -645,7 +649,40 @@ def run_tpu_training(
 
             now_mono = time.monotonic()
             wall_elapsed_sec = now_mono - init_mono
-            should_stop_wall = max_wall_seconds > 0.0 and wall_elapsed_sec >= max_wall_seconds
+            if is_master:
+                should_save_time = (
+                    save_interval_seconds > 0.0
+                    and (now_mono - last_save_time) >= save_interval_seconds
+                )
+                should_upload_hf_time = (
+                    hf_sync_enabled
+                    and hf_upload_interval_seconds > 0.0
+                    and (now_mono - last_hf_upload_time) >= hf_upload_interval_seconds
+                )
+                should_stop_wall = (
+                    max_wall_seconds > 0.0 and wall_elapsed_sec >= max_wall_seconds
+                )
+            else:
+                should_save_time = False
+                should_upload_hf_time = False
+                should_stop_wall = False
+
+            if use_xla and xm is not None and world_size > 1:
+                sync_flags = torch.tensor(
+                    [
+                        1.0 if should_save_time else 0.0,
+                        1.0 if should_upload_hf_time else 0.0,
+                        1.0 if should_stop_wall else 0.0,
+                    ],
+                    dtype=torch.float32,
+                    device=device,
+                )
+                sync_flags = xm.all_reduce(xm.REDUCE_MAX, sync_flags)
+                xm.mark_step()
+                synced = sync_flags.cpu().tolist()
+                should_save_time = synced[0] > 0.5
+                should_upload_hf_time = synced[1] > 0.5
+                should_stop_wall = synced[2] > 0.5
 
             log_due = (
                 step == start_step + 1
@@ -731,12 +768,6 @@ def run_tpu_training(
                     )
 
             should_save_step = (save_interval > 0 and step % save_interval == 0) or step == max_steps
-            should_save_time = save_interval_seconds > 0.0 and (now_mono - last_save_time) >= save_interval_seconds
-            should_upload_hf_time = (
-                hf_sync_enabled
-                and hf_upload_interval_seconds > 0.0
-                and (now_mono - last_hf_upload_time) >= hf_upload_interval_seconds
-            )
             if (should_save_step or should_save_time or should_upload_hf_time) and last_saved_step != step:
                 if is_master:
                     saved_ckpt_path = save_tpu_checkpoint(
